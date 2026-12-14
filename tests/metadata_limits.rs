@@ -50,6 +50,23 @@ fn metadata_limit_rejects_invalid_sizes_and_accepts_multi_gib_totals() {
 }
 
 #[tokio::test]
+async fn disjoint_sparse_writes_fit_without_a_second_extent_map() {
+    let store = MemoryStore::new();
+    let fs = Filesystem::new(limited(192 * 1024), store).unwrap();
+    let node = fs
+        .create(1, "sparse", libc::S_IFREG | 0o600, None, 0)
+        .await
+        .unwrap();
+    for i in 0..1024 {
+        fs.write(node.ino, i * 2, b"a").await.unwrap();
+    }
+    assert_eq!(node.attr().size, 2047);
+    fs.write(node.ino, 2044, b"four").await.unwrap();
+    assert_eq!(node.attr().size, 2048);
+    assert!(fs.metadata_usage().charged < 192 * 1024);
+}
+
+#[tokio::test]
 async fn explicit_metadata_limit_rejects_large_metadata_without_publishing_an_inode() {
     let config = Config::try_parse_from([
         "geesefs-rs",

@@ -32,6 +32,7 @@ mod disk;
 mod listing;
 mod lookup;
 mod reader;
+mod writer;
 
 pub struct Filesystem {
     pub config: Arc<Config>,
@@ -1178,84 +1179,6 @@ impl Filesystem {
         write::prepare_metadata(&self.config, state)
     }
 
-    pub async fn fsync(&self, ino: u64) -> Result<()> {
-        let node = self.node(ino)?;
-        let _gate = node.flush.lock().await;
-        let key = node.state.lock().unwrap().key.clone();
-        let busy = {
-            let ns = self.lock_namespace();
-            ns.is_moving(&key) || ns.is_deleting(&key) || Self::pending_rename(&ns, &key, None)
-        };
-        if busy {
-            return Err(self.again("fsync_binding_busy"));
-        }
-        self.flush_node_locked(&node).await
-    }
-
-    async fn flush_node_locked(&self, node: &Inode) -> Result<()> {
-        self.flush_node_locked_before(node, None).await
-    }
-
-    async fn flush_node_locked_before(
-        &self,
-        node: &Inode,
-        before: Option<&mut write::BeforeMutation<'_>>,
-    ) -> Result<()> {
-        let result = self.commit_node_locked(node, before).await;
-        let mut ns = self.lock_namespace();
-        let state = node.state.lock().unwrap();
-        ns.track_dirty(node.ino, &state);
-        result
-    }
-
-    async fn commit_node_locked(
-        &self,
-        node: &Inode,
-        before: Option<&mut write::BeforeMutation<'_>>,
-    ) -> Result<()> {
-        {
-            let mut state = node.state.lock().unwrap();
-            if state.deleted {
-                return Err(Error::Fs(libc::ENOENT));
-            }
-            // A durability barrier with no pending generation owns no upload
-            // work and must not reclaim the read cache's idle flush capacity.
-            if state.version == state.durable {
-                return Ok(());
-            }
-            if self.config.no_dir_object && file_type(state.mode) == FileType::Directory {
-                state.durable = state.version;
-                return Ok(());
-            }
-        }
-        let flusher = self
-            .flushers
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| Error::Cancelled)?;
-        write::flush_locked_before(
-            &self.store,
-            node,
-            &self.flush_lane,
-            flusher,
-            &self.config,
-            &self.upload_admission,
-            before,
-        )
-        .await
-    }
-
-    pub async fn flush_all(&self) -> Result<()> {
-        self.reconcile_pending_deletes().await?;
-        // Cost follows pending writes, never the clean namespace cardinality.
-        let nodes = self.lock_namespace().dirty_nodes();
-        for node in nodes {
-            self.fsync(node.ino).await?;
-        }
-        Ok(())
-    }
-
     pub async fn unlink(&self, parent: u64, name: &str, directory: bool) -> Result<()> {
         self.check_write()?;
         let key = self.child_key(parent, name)?;
@@ -1279,23 +1202,6 @@ impl Filesystem {
         }
         self.unlink_node(node, key, directory, Some((parent, name)))
             .await
-    }
-
-    /// Resolve owned ambiguous DELETEs before shutdown/retry. The retained name
-    /// binding excludes recreation; only the original inode can complete it.
-    pub async fn reconcile_pending_deletes(&self) -> Result<()> {
-        let pending: Vec<_> = {
-            let ns = self.lock_namespace();
-            ns.pending_deletes
-                .iter()
-                .map(|(key, ino)| Ok((key.clone(), ns.get(*ino)?)))
-                .collect::<Result<_>>()?
-        };
-        for (key, node) in pending {
-            let directory = node.attr().kind == FileType::Directory;
-            self.unlink_node(node, key, directory, None).await?;
-        }
-        Ok(())
     }
 
     async fn unlink_node(

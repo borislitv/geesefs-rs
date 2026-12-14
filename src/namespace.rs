@@ -220,10 +220,11 @@ impl Namespace {
         self.dirty.remove(key);
     }
 
-    pub(crate) fn dirty_nodes(&self) -> Vec<Arc<Inode>> {
+    pub(crate) fn flush_candidates(&self) -> Vec<Arc<Inode>> {
         self.dirty
-            .values()
-            .map(|ino| self.nodes[ino].clone())
+            .iter()
+            .filter(|(key, _)| !self.is_deleting(key))
+            .map(|(_, ino)| self.nodes[ino].clone())
             .collect()
     }
 

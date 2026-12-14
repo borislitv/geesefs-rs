@@ -118,6 +118,63 @@ fn rw_rename_ignores_unrelated_clean_inode_state() {
 }
 
 #[tokio::test]
+async fn stalled_put_keeps_an_independent_flush_lane_available() {
+    let store = MemoryStore::new();
+    let mut config = MemoryStore::config(32);
+    config.max_flushers = 2;
+    let fs = Filesystem::new(config, store.clone()).unwrap();
+    for key in ["a", "b"] {
+        store.seed(key, b"old");
+        let node = fs.lookup(1, key).await.unwrap();
+        fs.write(node.ino, 0, b"new").await.unwrap();
+    }
+    let (seen, release) = store.pause_put();
+    let flush = tokio::spawn(async move { fs.flush_all().await });
+    tokio::time::timeout(Duration::from_secs(3), seen)
+        .await
+        .unwrap()
+        .unwrap();
+    let progressed = tokio::time::timeout(Duration::from_secs(2), async {
+        while store.bytes("b") == b"old" {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    release.send(()).unwrap();
+    flush.await.unwrap().unwrap();
+    assert!(progressed.is_ok());
+    assert_eq!(store.bytes("a"), b"new");
+    assert_eq!(store.bytes("b"), b"new");
+}
+
+#[tokio::test]
+async fn ambiguous_delete_does_not_starve_or_resurrect_dirty_files() {
+    use std::sync::atomic::Ordering;
+    let store = MemoryStore::new();
+    let fs = store.filesystem(32);
+    for key in ["gone", "other"] {
+        store.seed(key, b"old");
+        let node = fs.lookup(1, key).await.unwrap();
+        fs.write(node.ino, 0, b"new").await.unwrap();
+    }
+    store
+        .delete_applied_error_once
+        .store(true, Ordering::SeqCst);
+    assert!(fs.unlink(1, "gone", false).await.is_err());
+    store
+        .delete_applied_error_once
+        .store(true, Ordering::SeqCst);
+    assert!(matches!(
+        fs.flush_all().await,
+        Err(geesefs_rs::error::Error::Timeout(_))
+    ));
+    assert_eq!(store.bytes("other"), b"new");
+    assert!(!store.objects.lock().unwrap().contains_key("gone"));
+    fs.shutdown().await.unwrap();
+    assert_eq!(store.put_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn flush_all_tracks_every_writer_mutation() {
     for mutation in ["write", "truncate", "setattr", "setxattr", "removexattr"] {
         let store = MemoryStore::new();

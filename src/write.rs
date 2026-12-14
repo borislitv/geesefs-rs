@@ -33,6 +33,53 @@ impl UploadAdmission {
     }
 }
 
+/// Extents are disjoint, so only one preceding entry can cross the left edge.
+fn intersecting_keys(
+    extents: &BTreeMap<u64, Extent>,
+    start: u64,
+    end: u64,
+) -> std::ops::Range<u64> {
+    if start >= end {
+        return end..end;
+    }
+    let first = extents
+        .range(..start)
+        .next_back()
+        .filter(|(_, extent)| extent.end > start)
+        .map_or(start, |(&offset, _)| offset);
+    first..end
+}
+
+/// Preserve both possible boundary fragments without copying payloads or
+/// collecting temporary map entries. PATCH reconciliation skips newer writes.
+fn cut_extents(extents: &mut BTreeMap<u64, Extent>, start: u64, end: u64, through: u64) {
+    let keys = intersecting_keys(extents, start, end);
+    let mut left = None;
+    let mut right = None;
+    for (offset, extent) in extents.extract_if(keys, |_, extent| extent.version <= through) {
+        if offset < start {
+            left = Some((
+                offset,
+                Extent {
+                    end: start,
+                    ..extent.clone()
+                },
+            ));
+        }
+        if extent.end > end {
+            right = Some((
+                end,
+                Extent {
+                    data_offset: extent.data_offset + (end - offset) as usize,
+                    ..extent
+                },
+            ));
+        }
+    }
+    extents.extend(left);
+    extents.extend(right);
+}
+
 pub fn insert_extent(state: &mut State, offset: u64, block: Block) -> Result<()> {
     let length = block.as_slice().len();
     if length == 0 {
@@ -47,39 +94,10 @@ pub fn insert_extent(state: &mut State, offset: u64, block: Block) -> Result<()>
     if state.extents.len() >= 65536 {
         return Err(Error::Fs(libc::ENOMEM));
     }
-    let _temporary = state
-        .metadata_budget()
-        .charge(2 * state.extents.len() * std::mem::size_of::<(u64, Extent)>())?;
-    let overlaps: Vec<_> = state
-        .extents
-        .range(..end)
-        .filter(|(_, e)| e.end > offset)
-        .map(|(&start, e)| (start, e.clone()))
-        .collect();
-    state.writer_mut_with(
+    let writer = state.writer_mut_with(
         3 * (std::mem::size_of::<(u64, Extent)>() + crate::metadata_budget::LINKS),
     )?;
-    for (start, extent) in overlaps {
-        state.writer_mut()?.extents.remove(&start);
-        if start < offset {
-            state.writer_mut()?.extents.insert(
-                start,
-                Extent {
-                    end: offset,
-                    ..extent.clone()
-                },
-            );
-        }
-        if extent.end > end {
-            state.writer_mut()?.extents.insert(
-                end,
-                Extent {
-                    data_offset: extent.data_offset + (end - start) as usize,
-                    ..extent
-                },
-            );
-        }
-    }
+    cut_extents(&mut writer.extents, offset, end, u64::MAX);
     state.version += 1;
     let version = state.version;
     state.writer_mut()?.extents.insert(
@@ -362,7 +380,8 @@ pub fn snapshot(node: &Inode, config: &Config) -> Result<Option<Snapshot>> {
 
 pub fn overlay(snapshot: &Snapshot, start: u64, data: &mut [u8]) {
     let end = start + data.len() as u64;
-    for (&offset, extent) in snapshot.extents.range(..end) {
+    let keys = intersecting_keys(&snapshot.extents, start, end);
+    for (&offset, extent) in snapshot.extents.range(keys) {
         let left = offset.max(start);
         let right = extent.end.min(end);
         if right <= left {
@@ -519,7 +538,8 @@ pub(crate) async fn flush_locked_before(
                             .ok_or(Error::Fs(libc::EFBIG))?;
                         let end = range.end.min(upload_size);
                         let length = end - offset;
-                        let dirty = snapshot.extents.range(..end).any(|(_, e)| e.end > offset);
+                        let keys = intersecting_keys(&snapshot.extents, offset, end);
+                        let dirty = snapshot.extents.range(keys).next().is_some();
                         let copy = !dirty && end <= snapshot.visible && snapshot.remote.is_some();
                         let at = offset;
                         let part_number = number as i32 + 1;
@@ -821,10 +841,9 @@ async fn refresh_conflict(
     let previous_bytes = state
         .metadata_budget()
         .estimate(|| snapshot.remote.as_ref().map_or(0, CachedRemote::bytes));
-    let _temporary = state.metadata_budget().charge(
-        4 * (incoming + previous_bytes)
-            + state.extents.len() * std::mem::size_of::<(u64, Extent)>(),
-    )?;
+    let _temporary = state
+        .metadata_budget()
+        .charge(4 * (incoming + previous_bytes))?;
     state.admit_metadata(
         incoming + 2 * (std::mem::size_of::<(u64, Extent)>() + crate::metadata_budget::LINKS),
     )?;
@@ -855,32 +874,13 @@ async fn refresh_conflict(
     } else {
         metadata
     };
-    let overlapping: Vec<_> = state
-        .extents
-        .range(..end)
-        .filter(|(_, extent)| discard && extent.end > start && extent.version <= snapshot.version)
-        .map(|(&offset, extent)| (offset, extent.clone()))
-        .collect();
-    for (offset, extent) in overlapping {
-        state.writer_mut()?.extents.remove(&offset);
-        if offset < start {
-            state.writer_mut()?.extents.insert(
-                offset,
-                Extent {
-                    end: start,
-                    ..extent.clone()
-                },
-            );
-        }
-        if extent.end > end {
-            state.writer_mut()?.extents.insert(
-                end,
-                Extent {
-                    data_offset: extent.data_offset + (end - offset) as usize,
-                    ..extent
-                },
-            );
-        }
+    if discard {
+        cut_extents(
+            &mut state.writer_mut()?.extents,
+            start,
+            end,
+            snapshot.version,
+        );
     }
     if discard && state.version == snapshot.version && state.extents.is_empty() {
         state.size = head.size;
@@ -917,8 +917,11 @@ async fn patch_snapshot(
     // Keep each request within a fixed payload lane; never materialize an object.
     let mut ranges: Vec<(u64, u64)> = snapshot
         .extents
-        .iter()
-        .filter(|(_, e)| e.end > skip_before)
+        .range(intersecting_keys(
+            &snapshot.extents,
+            skip_before,
+            snapshot.size,
+        ))
         .map(|(&start, e)| (start.max(skip_before), e.end))
         .collect();
     if snapshot.size > remote.size {
@@ -1092,10 +1095,15 @@ pub(crate) fn remote_only(snapshot: &Snapshot, offset: u64, length: usize) -> bo
                 .min(snapshot.visible)
                 .min(remote.size)
                 .saturating_sub(offset)
-            && !snapshot
+            && snapshot
                 .extents
-                .range(..offset + length as u64)
-                .any(|(_, extent)| extent.end > offset)
+                .range(intersecting_keys(
+                    &snapshot.extents,
+                    offset,
+                    offset + length as u64,
+                ))
+                .next()
+                .is_none()
     })
 }
 
@@ -1125,7 +1133,8 @@ pub async fn materialize(
             .saturating_sub(offset)
             .min(length as u64) as usize;
         let mut covered = offset;
-        for (&start, extent) in snapshot.extents.range(..offset + available as u64) {
+        let keys = intersecting_keys(&snapshot.extents, offset, offset + available as u64);
+        for (&start, extent) in snapshot.extents.range(keys) {
             if start > covered {
                 break;
             }

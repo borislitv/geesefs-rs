@@ -16,7 +16,8 @@ pub struct Namespace {
     pub(crate) inodes: Arc<InodeIndex>,
     dirty: BTreeMap<crate::metadata_budget::SharedKey, u64>,
     pub names: BTreeMap<crate::metadata_budget::SharedKey, u64>,
-    pub tombstones: BTreeMap<String, Instant>,
+    // Fixed lifetime: insertion order is also expiry order. Never promote on lookup.
+    tombstones: lru::LruCache<String, Instant>,
     pub epoch: u64,
     pub moving: BTreeSet<String>,
     /// Two prefixes per pending live inode, retained across failed move attempts.
@@ -65,7 +66,7 @@ impl Namespace {
             inodes,
             dirty: BTreeMap::new(),
             names: BTreeMap::from([(root_key, 1)]),
-            tombstones: BTreeMap::new(),
+            tombstones: lru::LruCache::unbounded(),
             epoch: 0,
             moving: BTreeSet::new(),
             pending_moves: BTreeMap::new(),
@@ -135,7 +136,7 @@ impl Namespace {
     pub(crate) fn reserve_tombstone(&mut self, key: &str) -> Result<MetadataCharge> {
         self.hidden(key);
         if self.tombstones.len() + self.moving.len() >= self.limit
-            && !self.tombstones.contains_key(key)
+            && !self.tombstones.contains(key)
             && !self.moving.contains(key)
         {
             return Err(Error::Fs(libc::ENOMEM));
@@ -149,15 +150,13 @@ impl Namespace {
         key: &str,
         mut credit: MetadataCharge,
     ) -> Result<()> {
-        if !self.tombstones.contains_key(key) {
+        if !self.tombstones.contains(key) {
             self.operation_charge.ensure_from(
                 self.operation_charge.bytes() + Self::operation_bytes(key),
                 &mut credit,
             )?;
         }
-        self.tombstones
-            .insert(key.to_owned(), Instant::now() + Duration::from_secs(60));
-        self.changed(key);
+        self.mark_hidden(key);
         Ok(())
     }
 
@@ -228,19 +227,35 @@ impl Namespace {
             .collect()
     }
 
+    fn mark_hidden(&mut self, key: &str) {
+        self.tombstones
+            .put(key.to_owned(), Instant::now() + Duration::from_secs(60));
+        self.changed(key);
+    }
+
+    pub(crate) fn is_hidden(&self, key: &str) -> bool {
+        self.tombstones
+            .peek(key)
+            .is_some_and(|until| *until > Instant::now())
+    }
+
     pub fn hidden(&mut self, key: &str) -> bool {
+        if self.tombstones.is_empty() {
+            return false;
+        }
         let now = Instant::now();
         let mut released = 0;
-        self.tombstones.retain(|key, until| {
+        while let Some((oldest, until)) = self.tombstones.peek_lru() {
             if *until > now {
-                true
-            } else {
-                released += Self::operation_bytes(key);
-                false
+                break;
             }
-        });
-        self.release_operations(released);
-        self.tombstones.contains_key(key)
+            released += Self::operation_bytes(oldest);
+            self.tombstones.pop_lru();
+        }
+        if released > 0 {
+            self.release_operations(released);
+        }
+        self.tombstones.contains(key)
     }
 
     fn operation_bytes(key: &str) -> usize {
@@ -259,7 +274,7 @@ impl Namespace {
     }
 
     pub(crate) fn remove_tombstone(&mut self, key: &str) {
-        if self.tombstones.remove(key).is_some() {
+        if self.tombstones.pop(key).is_some() {
             self.release_operations(Self::operation_bytes(key));
         }
     }
@@ -267,18 +282,16 @@ impl Namespace {
     pub(crate) fn begin_pending_delete(&mut self, key: &str, ino: u64) -> Result<()> {
         self.hidden(key);
         if self.tombstones.len() + self.moving.len() >= self.limit
-            && !self.tombstones.contains_key(key)
+            && !self.tombstones.contains(key)
             && !self.moving.contains(key)
         {
             return Err(Error::Fs(libc::ENOMEM));
         }
-        let slots = usize::from(!self.tombstones.contains_key(key))
+        let slots = usize::from(!self.tombstones.contains(key))
             + usize::from(!self.pending_deletes.contains_key(key));
         self.reserve_operations(slots * Self::operation_bytes(key))?;
-        self.tombstones
-            .insert(key.into(), Instant::now() + Duration::from_secs(60));
+        self.mark_hidden(key);
         self.pending_deletes.insert(key.into(), ino);
-        self.changed(key);
         Ok(())
     }
 
@@ -309,17 +322,15 @@ impl Namespace {
     pub fn tombstone(&mut self, key: &str) -> Result<()> {
         self.hidden(key);
         if self.tombstones.len() + self.moving.len() >= self.limit
-            && !self.tombstones.contains_key(key)
+            && !self.tombstones.contains(key)
             && !self.moving.contains(key)
         {
             return Err(Error::Fs(libc::ENOMEM));
         }
-        if !self.tombstones.contains_key(key) {
+        if !self.tombstones.contains(key) {
             self.reserve_operations(Self::operation_bytes(key))?;
         }
-        self.tombstones
-            .insert(key.to_owned(), Instant::now() + Duration::from_secs(60));
-        self.changed(key);
+        self.mark_hidden(key);
         Ok(())
     }
 

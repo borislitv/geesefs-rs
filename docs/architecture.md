@@ -20,8 +20,10 @@ Linux VFS / FUSE
 
 `src/main.rs` validates foreground configuration, constructs the SDK/runtime,
 mounts fuser, runs periodic dirty-file flushing and optionally writes allocator
-statistics. Startup multipart expiry is prefix-confined and must be explicitly
-disabled for a read-only diagnostic requiring no backend mutation.
+statistics. Read-only mounts skip multipart expiry and reject WRITE before
+copying its payload. The ingress allowance joins the data lane on these mounts.
+On writable mounts expiry is prefix-confined; use `--no-expire-multipart` if
+another client owns cleanup of incomplete uploads in a shared prefix.
 
 `Fuse::spawn` admits at most `max_requests` active jobs. Closing admission returns
 EINTR. Saturation waits on the existing semaphore in the fixed fuser receiver

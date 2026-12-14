@@ -941,6 +941,23 @@ fn admission_and_execution_share_one_deadline_on_a_driven_current_thread_runtime
 }
 
 #[test]
+fn read_only_write_returns_erofs_even_without_ingress_capacity() {
+    let (runtime, store, fs) = configured_fixture(|config| {
+        config.mount_options = vec!["ro".into()];
+    });
+    store.seed("file", b"original");
+    let ino = runtime.block_on(fs.lookup(1, "file")).unwrap().ino;
+    let mut session = Session::new(fs.clone(), &runtime);
+    let handle = open(&mut session, ino);
+    let request = write(&mut session, ino, handle, b"change", libc::O_RDWR);
+    let reply = session.receive();
+    assert_eq!((unique(&reply), errno(&reply)), (request, -libc::EROFS));
+    assert_eq!(fs.ingress.limit(), 0);
+    assert_eq!(store.bytes("file"), b"original");
+    session.close();
+}
+
+#[test]
 fn expired_queued_writes_do_not_mutate_or_retain_ingress() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

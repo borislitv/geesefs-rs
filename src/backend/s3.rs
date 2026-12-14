@@ -990,7 +990,8 @@ impl S3 {
             .gzip(true)
             .build()
             .map_err(|_| Error::Config("extension HTTP client initialization failed".into()))?;
-        self.multipart_age = (!config.no_expire_multipart).then_some(config.multipart_age);
+        self.multipart_age =
+            (!config.read_only() && !config.no_expire_multipart).then_some(config.multipart_age);
         self.copy_threshold = Some(config.multipart_copy_threshold * 1024 * 1024);
         self.storage_class = config.storage_class.clone();
         self.cold_min_size = config.cold_min_size;
@@ -1676,6 +1677,11 @@ impl S3 {
             .await
             .map_err(|e| backend("GET", e.as_service_error().and_then(|e| e.code()), &e))?;
         let expected_range = format!("bytes {offset}-{end}/{}", head.size);
+        if response.e_tag().is_some_and(|etag| etag != head.etag) {
+            return Err(Error::InvalidResponse(
+                "GET ETag differs from If-Match".into(),
+            ));
+        }
         if response.content_length() != Some(length as i64)
             || response.content_range() != Some(expected_range.as_str())
         {

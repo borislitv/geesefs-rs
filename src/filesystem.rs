@@ -1164,7 +1164,11 @@ impl Filesystem {
             inodes: namespace.inodes.clone(),
             kernel_lookup_entries: std::sync::atomic::AtomicU64::new(1),
             namespace: Arc::new(Mutex::new(namespace)),
-            ingress: Budget::new(ingress_bytes)?,
+            ingress: if ingress_bytes == 0 {
+                Budget::disabled()
+            } else {
+                Budget::new(ingress_bytes)?
+            },
             metadata,
             data: Budget::new(data_bytes)?,
             disk: Arc::new(Mutex::new(DiskTier {
@@ -1217,7 +1221,7 @@ impl Filesystem {
     }
 
     pub fn check_write(&self) -> Result<()> {
-        if self.config.mount_options.iter().any(|v| v == "ro") {
+        if self.config.read_only() {
             return Err(Error::Fs(libc::EROFS));
         }
         if self.closing.load(Ordering::Acquire) {

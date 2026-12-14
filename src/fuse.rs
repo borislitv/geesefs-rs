@@ -993,6 +993,10 @@ impl fuser::Filesystem for Fuse {
             (offset, data.len() as u64),
             reply,
         );
+        if let Err(error) = self.fs.check_write() {
+            reply.failure(error);
+            return;
+        }
         if data.len() > MAX_IO {
             reply.error(Errno::EINVAL);
             return;

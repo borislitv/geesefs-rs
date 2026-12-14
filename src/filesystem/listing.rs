@@ -12,7 +12,7 @@ fn ambiguous_prefixes<'a>(
         (ch < '/'
             && name > after
             && crate::namespace::valid_component(name)
-            && name.bytes().chain([b'/']).gt(high.bytes()))
+            && name.bytes().chain(*b"/").gt(high.bytes()))
         .then_some(name)
     })
 }

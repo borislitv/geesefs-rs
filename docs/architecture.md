@@ -96,8 +96,11 @@ removed or renamed bindings. Pending operations remain retryable rather than
 pretending S3 copy/delete is an atomic POSIX rename.
 
 `src/filesystem/lookup.rs` binds a cold observation to parent, name and epoch.
-Only the live leader owns the in-flight entry. Waiters recheck the binding and
-TTL on completion or cancellation; mutations make their own probes. Positive
+Only the live leader owns the charged in-flight entry. Already subscribed
+readers can share a validated presence or absence after rechecking the parent,
+epoch and current binding. With negative caching disabled, a subsequent call
+still probes again. Cancellation publishes no result. Mutations issue independent
+probes and skip an already owned speculative preload. Positive
 and negative publication both check the binding, version, ETag and fetched time.
 An old miss cannot remove a newer inode or install a negative result over it.
 The ETag alone does not version metadata. Unrelated mutations need not invalidate
@@ -120,10 +123,17 @@ their relevant subtree, rather than locking unrelated cached inodes.
 
 `src/filesystem/writer.rs` drains independent dirty files with at most
 `max_flushers` borrowed futures per sweep. Each commit still takes the inode
-gate and the mount-wide flush permit. Pending deletions exclude their subtrees;
-reconciliation errors precede write errors, which retain dirty-key order rather
+gate and the mount-wide flush permit. One namespace transaction selects pending
+deletes and dirty files, excluding the pending subtrees. A revoked delete intent
+cannot be replayed after waiting for the gate. A local metadata shortage before
+the first mutation gets one serial retry after parallel jobs release their
+temporary credit. Reconciliation errors precede write errors, which retain dirty-key order rather
 than completion order. `src/write.rs` seeks the only possible crossing predecessor
 and edits disjoint extents in place, retaining just the two boundary fragments.
+Read, upload and retry snapshots share the immutable tree and its admission.
+An edit of a pinned generation first funds a private copy. A matching commit
+can release the live tree even if a reader still owns the snapshot. Charging
+this backing separately avoids a full-map admission for every narrow read.
 
 Local directory overlays seek directly between immediate children, skipping
 entire cached subtrees. Expired wide directories yield after at most 128 ordered
@@ -154,6 +164,10 @@ selected FUSE name before stopping. For example, `pkg.rpm` sorts before `pkg/`
 on the wire, but after `pkg` locally. If one continuation page cannot establish
 the order, probe the remaining ambiguous subtrees by exact prefix. Work is
 bounded by the boundary name, not the length of a run of `pkg-*` siblings.
+If the parent alone can be listed or the probe plan cannot be admitted, scan
+the remaining parent pages as needed. Do not infer absence from a denial.
+RMDIR and replacement checks can stop on the first visible child without
+sorting or publishing a child inode.
 
 Cached pages validate every unconsumed child's binding, type and freshness. A
 FUSE frame resumes the same backend page but binary-searches past names already

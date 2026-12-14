@@ -117,6 +117,193 @@ async fn flush_failure_cannot_starve_independent_inodes() {
 }
 
 #[tokio::test]
+async fn cold_miss_is_shared_only_by_current_waiters() {
+    let store = MemoryStore::new();
+    let fs = store.filesystem(32);
+    let (seen, release) = store.pause_head();
+    let mut first = Box::pin(fs.lookup(1, "late"));
+    assert!(first.as_mut().now_or_never().is_none());
+    seen.await.unwrap();
+    let mut second = Box::pin(fs.lookup(1, "late"));
+    assert!(second.as_mut().now_or_never().is_none());
+    release.send(()).unwrap();
+    assert!(matches!(first.await, Err(Error::Fs(libc::ENOENT))));
+    assert!(matches!(second.await, Err(Error::Fs(libc::ENOENT))));
+    assert_eq!(*store.head_keys.lock().unwrap(), ["late", "late/"]);
+    assert_eq!(store.list_calls.load(Ordering::Relaxed), 1);
+    store.seed("late", b"new");
+    assert_eq!(fs.lookup(1, "late").await.unwrap().attr().size, 3);
+}
+
+#[tokio::test]
+async fn rename_checks_nonempty_destination_without_waiting_for_child_metadata() {
+    let store = MemoryStore::new();
+    store.standard_listing.store(true, Ordering::Relaxed);
+    for key in ["src/", "dst/", "dst/child"] {
+        store.seed(key, b"");
+    }
+    let fs = store.filesystem(32);
+    let dst = fs.lookup(1, "dst").await.unwrap();
+    let (seen, release) = store.pause_head();
+    let mut child = Box::pin(fs.lookup(dst.ino, "child"));
+    assert!(child.as_mut().now_or_never().is_none());
+    seen.await.unwrap();
+    let result = timeout(Duration::from_secs(1), fs.rename(1, "src", 1, "dst")).await;
+    release.send(()).unwrap();
+    child.await.unwrap();
+    assert!(matches!(result, Ok(Err(Error::Fs(libc::ENOTEMPTY)))));
+    assert_eq!(store.copy_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(store.delete_calls.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn common_prefix_does_not_renew_expired_permissions_when_a_marker_appears() {
+    for lookahead in [false, true] {
+        let store = MemoryStore::new();
+        store.page_size.store(1, Ordering::Relaxed);
+        store.seed("pkg/child", b"child");
+        let fs = store.filesystem(32);
+        let dir = fs.lookup(1, "pkg").await.unwrap();
+        assert_eq!(dir.attr().perm, 0o755);
+        dir.state.lock().unwrap().fetched -= fs.config.stat_cache_ttl;
+        store.seed("pkg/", b"");
+        store
+            .objects
+            .lock()
+            .unwrap()
+            .get_mut("pkg/")
+            .unwrap()
+            .metadata
+            .insert("mode".into(), "448".into());
+        if lookahead {
+            store.seed("pkg-0", b"a");
+            store.seed("pkg-1", b"b");
+        }
+        let page = fs.directory_chunk(1, "", 1).await.unwrap();
+        assert_eq!(page[0].name, "pkg");
+        assert_eq!(
+            fs.refresh_inode_if_expired(dir.ino)
+                .await
+                .unwrap()
+                .attr()
+                .perm,
+            0o700
+        );
+        assert_eq!(fs.lookup(1, "pkg").await.unwrap().attr().perm, 0o700);
+    }
+}
+
+#[tokio::test]
+async fn sdk_listing_never_probes_dot_components_for_ordinary_names() {
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let mut config = MemoryStore::config(32);
+    config.list_type = Some(ListType::Extended);
+    config.stat_cache_ttl = Duration::ZERO;
+    let s = client(&server).with_options(&config).unwrap();
+    let fs = Filesystem::new(config, Arc::new(s)).unwrap();
+    let task = std::thread::spawn(move || {
+        for (after, token, index) in [
+            ("", "", 0),
+            ("", "opaque1", 1),
+            ("", "", 3),
+            ("..-a-0", "", 1),
+            ("..-a-1", "", 2),
+            ("..-a-2", "", 3),
+        ] {
+            let request = server.recv_timeout(DEADLINE).unwrap().unwrap();
+            let url = reqwest::Url::parse(&format!("http://localhost{}", request.url())).unwrap();
+            let query = url
+                .query_pairs()
+                .collect::<std::collections::BTreeMap<_, _>>();
+            let probe = index == 3 && after.is_empty();
+            assert_eq!(
+                query["prefix"],
+                if probe { "prefix/..-a/" } else { "prefix/" }
+            );
+            assert_eq!(
+                query.get("continuation-token").map_or("", |s| s.as_ref()),
+                token
+            );
+            assert_eq!(query.contains_key("start-after"), !after.is_empty());
+            if !after.is_empty() {
+                assert_eq!(query["start-after"], format!("prefix/{after}"));
+            }
+            let mut xml = format!("<ListBucketResult><IsTruncated>{}</IsTruncated>", index < 2);
+            if index < 2 {
+                xml.push_str(&format!(
+                    "<NextContinuationToken>opaque{}</NextContinuationToken>",
+                    index + 1
+                ));
+            }
+            if index < 3 {
+                xml.push_str(&format!("<Contents><Key>prefix/..-a-{index}</Key><Size>1</Size><ETag>v</ETag></Contents>"));
+            }
+            request
+                .respond(Response::from_string(xml + "</ListBucketResult>"))
+                .unwrap();
+        }
+    });
+    let mut after = String::new();
+    for i in 0..3 {
+        let page = fs.directory_chunk(1, &after, 1).await.unwrap();
+        after = page[0].name.to_string();
+        assert_eq!(after, format!("..-a-{i}"));
+    }
+    assert!(fs.directory_chunk(1, &after, 1).await.unwrap().is_empty());
+    task.join().unwrap();
+}
+
+#[tokio::test]
+async fn denied_subtree_probe_resumes_the_authorized_parent_cursor() {
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let mut config = MemoryStore::config(32);
+    config.list_type = Some(ListType::Extended);
+    config.stat_cache_ttl = Duration::ZERO;
+    let s = client(&server).with_options(&config).unwrap();
+    let fs = Filesystem::new(config, Arc::new(s)).unwrap();
+    let task = std::thread::spawn(move || {
+        for (index, token) in ["", "first", "", "second"].into_iter().enumerate() {
+            let request = server.recv_timeout(DEADLINE).unwrap().unwrap();
+            let url = reqwest::Url::parse(&format!("http://localhost{}", request.url())).unwrap();
+            let query = url
+                .query_pairs()
+                .collect::<std::collections::BTreeMap<_, _>>();
+            assert_eq!(
+                query.get("continuation-token").map_or("", |s| s.as_ref()),
+                token
+            );
+            if index == 2 {
+                assert_eq!(query["prefix"], "prefix/pkg/");
+                request
+                    .respond(
+                        Response::from_string("<Error><Code>AccessDenied</Code></Error>")
+                            .with_status_code(403),
+                    )
+                    .unwrap();
+                continue;
+            }
+            assert_eq!(query["prefix"], "prefix/");
+            let page = if index < 2 {
+                let next = ["first", "second"][index];
+                format!(
+                    "<IsTruncated>true</IsTruncated><NextContinuationToken>{next}</NextContinuationToken><Contents><Key>prefix/pkg-{index}</Key><Size>1</Size><ETag>v</ETag></Contents>"
+                )
+            } else {
+                "<IsTruncated>false</IsTruncated><CommonPrefixes><Prefix>prefix/pkg/</Prefix></CommonPrefixes>".into()
+            };
+            request
+                .respond(Response::from_string(format!(
+                    "<ListBucketResult>{page}</ListBucketResult>"
+                )))
+                .unwrap();
+        }
+    });
+    let first = fs.directory_chunk(1, "", 1).await.unwrap();
+    assert_eq!(first[0].name, "pkg");
+    task.join().unwrap();
+}
+
+#[tokio::test]
 async fn same_cold_key_lookups_should_agree() {
     let store = MemoryStore::new();
     store.page_size.store(1, Ordering::SeqCst);
@@ -257,32 +444,48 @@ async fn directory_boundaries_preserve_nested_prefixes_across_multiple_wire_page
 
 #[tokio::test]
 async fn long_punctuation_run_has_bounded_lookahead_and_stable_seek() {
-    for mode in [ListType::V1, ListType::V2, ListType::Extended] {
-        for directory in [false, true] {
-            let store = MemoryStore::new();
-            store.page_size.store(2, Ordering::SeqCst);
-            for i in 0..64 {
-                store.seed(&format!("pkg-{i:03}"), b"package");
-            }
-            if directory {
-                store.seed("pkg/child", b"child");
-            }
-            let mut config = MemoryStore::config(32);
-            config.list_type = Some(mode);
-            config.stat_cache_ttl = Duration::ZERO;
-            let fs = Filesystem::new(config, store.clone()).unwrap();
-            for _ in 0..2 {
-                let before = store.list_calls.load(Ordering::Relaxed);
-                let page = fs.directory_chunk(1, "", 1).await.unwrap();
-                assert_eq!(page[0].name, if directory { "pkg" } else { "pkg-000" });
-                assert!(store.list_calls.load(Ordering::Relaxed) - before <= 3);
-            }
-            assert_eq!(
-                fs.directory_chunk(1, "pkg-062", 1).await.unwrap()[0].name,
-                "pkg-063"
-            );
+    for directory in [false, true] {
+        let store = MemoryStore::new();
+        store.page_size.store(2, Ordering::SeqCst);
+        for i in 0..64 {
+            store.seed(&format!("pkg-{i:03}"), b"package");
         }
+        if directory {
+            store.seed("pkg/child", b"child");
+        }
+        let mut config = MemoryStore::config(32);
+        config.stat_cache_ttl = Duration::ZERO;
+        let fs = Filesystem::new(config, store.clone()).unwrap();
+        for _ in 0..2 {
+            let before = store.list_calls.load(Ordering::Relaxed);
+            let page = fs.directory_chunk(1, "", 1).await.unwrap();
+            assert_eq!(page[0].name, if directory { "pkg" } else { "pkg-000" });
+            assert!(store.list_calls.load(Ordering::Relaxed) - before <= 3);
+        }
+        assert_eq!(
+            fs.directory_chunk(1, "pkg-062", 1).await.unwrap()[0].name,
+            "pkg-063"
+        );
     }
+}
+
+#[tokio::test]
+async fn rmdir_stops_after_the_first_visible_child_without_sorting() {
+    let store = MemoryStore::new();
+    store.page_size.store(1, Ordering::Relaxed);
+    store.seed("dir/", b"");
+    for i in 0..4 {
+        store.seed(&format!("dir/pkg-{i}"), b"content");
+    }
+    *store.failed_list_prefix.lock().unwrap() = Some("dir/pkg/".into());
+    let fs = store.filesystem(32);
+    assert!(matches!(
+        fs.unlink(1, "dir", true).await,
+        Err(Error::Fs(libc::ENOTEMPTY))
+    ));
+    // The marker occupies the entire first page. Stop on the next one.
+    assert_eq!(store.list_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(store.delete_calls.load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test]
@@ -320,7 +523,10 @@ async fn stale_negative_must_not_erase_newer_positive() {
 async fn unrelated_required_read_must_not_wait_for_speculative_tail() {
     let store = MemoryStore::new();
     store.seed("pkg.rpm", &vec![7; 12 * MIB]);
-    let (fs, _dir) = store.disk_filesystem(MemoryStore::config(64)).await;
+    let mut config = MemoryStore::config(64);
+    config.read_ahead = 5 * 1024;
+    config.read_ahead_parallel = 5 * 1024;
+    let (fs, _dir) = store.disk_filesystem(config).await;
     let ino = fs.lookup(1, "pkg.rpm").await.unwrap().ino;
     let a = fs.open_file(ino, false).unwrap();
     let b = fs.open_file(ino, false).unwrap();
@@ -334,6 +540,10 @@ async fn unrelated_required_read_must_not_wait_for_speculative_tail() {
     timeout(DEADLINE, store.read_started.notified())
         .await
         .unwrap();
+    assert_eq!(
+        *store.read_ranges.lock().unwrap(),
+        [(4 * MIB as u64, 5 * MIB)]
+    );
     let mut second = tokio::spawn(async move { b.read(0, 4096).await });
     let control = fs.open_file(ino, false).unwrap();
     let independently = timeout(Duration::from_secs(1), control.read(10 * MIB as u64, 4096))
@@ -343,6 +553,8 @@ async fn unrelated_required_read_must_not_wait_for_speculative_tail() {
     assert_eq!(independently.as_slice(), &[7; 4096]);
     let ready = timeout(DEADLINE, &mut second).await;
     let blocked = ready.is_err();
+    assert!(!first.is_finished());
+    assert!(store.read_ranges.lock().unwrap().contains(&(0, 4 * MIB)));
     gate.add_permits(1);
     first.await.unwrap().unwrap();
     let second = match ready {
@@ -385,10 +597,24 @@ fn recovering_tier_does_not_consume_a_discarded_tail() {
             wait.recv_timeout(DEADLINE).unwrap();
         });
         seen.await.unwrap();
-        assert_eq!(
-            fs.read(ino, 0, 131072).await.unwrap().as_slice(),
-            &[3; 131072]
+        let (left, right) = (
+            fs.open_file(ino, false).unwrap(),
+            fs.open_file(ino, false).unwrap(),
         );
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *store.read_gate.lock().unwrap() = Some(gate.clone());
+        let leader = tokio::spawn(async move { left.read(0, 131072).await });
+        timeout(DEADLINE, store.read_started.notified())
+            .await
+            .unwrap();
+        let start = 5 * MIB as u64 - 4096;
+        let mut overlap = Box::pin(right.read(start, 8192));
+        assert!(overlap.as_mut().now_or_never().is_none());
+        *store.read_gate.lock().unwrap() = None;
+        gate.add_permits(1);
+        assert_eq!(leader.await.unwrap().unwrap().as_slice(), &[3; 131072]);
+        assert_eq!(overlap.await.unwrap().as_slice(), &[3; 8192]);
+        let retries = store.read_ranges.lock().unwrap().clone();
         assert_eq!(fs.disk_cache_state(), Some(State::Recovering));
         store.read_ranges.lock().unwrap().clear();
         let mut replied = false;
@@ -406,6 +632,7 @@ fn recovering_tier_does_not_consume_a_discarded_tail() {
         release.send(()).unwrap();
         blocker.await.unwrap();
         fs.shutdown().await.unwrap();
+        assert_eq!(retries, [(0, 5 * MIB), (start, 8192)]);
         assert_eq!(ranges, [(6 * MIB as u64, 131072)]);
     });
 }

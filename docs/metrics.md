@@ -96,7 +96,7 @@ omitted, not fabricated zero occupancy or a successful Ready observation.
 | Metric | Meaning |
 | --- | --- |
 | `geesefs_disk_cache_funding_bytes` | Fixed payload-budget deduction; not measured heap or RSS |
-| `geesefs_disk_cache_eligibility_decisions_total{reason}` | Sixteen fixed required-window decisions/observations; excludes optional population. Contention can be followed by successful eligibility |
+| `geesefs_disk_cache_eligibility_decisions_total{reason}` | Sixteen fixed read-window observations. Namespace and inode contention include optional population checks (possibly several per window), and can be followed by successful eligibility |
 | `geesefs_disk_cache_read_fallbacks_total{reason}` | Thirteen fixed admission/I/O/validation outcomes; not mutually exclusive S3 misses |
 | `geesefs_disk_cache_active_read_jobs` / `geesefs_disk_cache_active_spill_jobs` | Actual independently funded owners, at most four reads and three spills; includes work outliving its observer |
 | `geesefs_disk_cache_queued_reads` | Key-free FIFO waiters charged to their read windows |

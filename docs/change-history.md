@@ -15,6 +15,13 @@ overlaps directly and finish independent flushes after a conflict. Use one SDK T
 connector and system allocation counters. Foyer remains the published 0.22.6;
 see [open work](next-work.md) for startup, recovery and acceptance limits.
 
+Follow-up: keep cold misses within the waiting group, preserve marker freshness
+and avoid type resolution or ordered lookahead for directory emptiness. Snapshot
+pending deletes and dirty names together, revalidate rejected delete intents,
+and share charged extent trees until a writer edits a pinned generation. Rust
+source API: `Namespace.tombstones` is private to enforce expiry order and
+`WriterState.extents` now exposes read-only map access through `Extents`.
+
 ## v0.1.23: keep validated L2 reads available during slow population
 
 A background spill waits for Foyer's flush and reclaim work across the store.

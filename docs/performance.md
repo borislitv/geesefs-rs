@@ -67,8 +67,11 @@ scopes, failures and tables. Current access wiring is verified separately in
 ## Reproduction
 
 The release profile uses `lto = "thin"` and `codegen-units = 1`; retain these
-settings with executable provenance. Linking takes longer. The matched profile
-comparison uses the explicit System allocator; default builds still use jemalloc.
+settings with executable provenance. Linking takes longer. The historical matched
+profile comparison used explicit System builds when the default was jemalloc.
+Current builds always use the instrumented system allocator. Keep the allocator
+and measurement scope alongside the numbers: the Rust disk benchmark rejects
+unknown or mixed definitions, including a jemalloc baseline versus System.
 Do not generalize one allocator/workload's gains to every configuration.
 
 Run these inside an isolated Linux/FUSE fixture, in Kubernetes or on an authorized

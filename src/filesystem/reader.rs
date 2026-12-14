@@ -143,32 +143,35 @@ impl Filesystem {
                 .disk_cache_regex
                 .as_ref()
                 .is_some_and(|regex| regex.matches(&format!("/{path}")));
-        let persistent = clean
-            && selected_path
-            && matches!(
-                self.disk_cache_state(),
-                Some(crate::disk_cache::State::Prepared | crate::disk_cache::State::Ready)
-            )
-            && self
-                .check_disk_population(&node, generation, &path, &|_| ())
-                .is_ok();
+        let accepts_prefetch = || {
+            clean
+                && selected_path
+                && matches!(
+                    self.disk_cache_state(),
+                    Some(crate::disk_cache::State::Prepared | crate::disk_cache::State::Ready)
+                )
+                && self
+                    .check_disk_population(&node, generation, &path, &|_| ())
+                    .is_ok()
+        };
         let budgets = self.effective_budgets();
         let window_limit = if single_buffer {
             budgets.max_effective_window_bytes
         } else {
             budgets.max_overlay_window_bytes
         };
-        let plan = read::ReadPlan::new(
-            offset..offset + length as u64,
-            size,
-            if persistent { window } else { 0 },
-            window_limit,
-            budgets.read_parallel_chunk_bytes.max(1),
-        );
         // FUSE may issue neighboring reads before the first window completes.
         // Waiting readers must not reserve another whole window and evict the
         // very fill they can reuse. Recheck after wakeup and after taking ownership.
         let (fill, range) = 'fill: loop {
+            // An overlapping fill can start recovery while we are subscribed.
+            let plan = read::ReadPlan::new(
+                offset..offset + length as u64,
+                size,
+                if accepts_prefetch() { window } else { 0 },
+                window_limit,
+                budgets.read_parallel_chunk_bytes.max(1),
+            );
             let admission = read::start_fill(&node, generation, &plan, pattern);
             match admission {
                 read::FillAdmission::Leader(owner, range) => {
@@ -240,7 +243,7 @@ impl Filesystem {
                 .admit(
                     (if single_buffer { 1 } else { 2 }) * prefetch
                         + length
-                        + if single_buffer && self.disk_funding_bytes > 0 {
+                        + if single_buffer && selected_path {
                             read::disk_window_admission(start, start + prefetch as u64, size)
                                 + self.disk_gap_pipeline_bytes(read::disk_coverage(
                                     start,
@@ -255,6 +258,15 @@ impl Filesystem {
             // Capture payload owners only after admission. Pinning dirty extents
             // while waiting for their own permits would deadlock a pressured read.
             let snapshot = read::snapshot(&node)?;
+            if prefetch > length && (snapshot.key != path || !accepts_prefetch()) {
+                // Return the speculative credit before admitting a smaller
+                // request. No source was started or hint recorded yet.
+                drop(snapshot);
+                drop(charge);
+                start = offset;
+                prefetch = length;
+                continue;
+            }
             let available = (snapshot.size.saturating_sub(start)).min(prefetch as u64) as usize;
             if single_buffer && !write::remote_only(&snapshot, start, available) {
                 drop(snapshot);
@@ -346,7 +358,7 @@ impl Filesystem {
             }
             None
         };
-        let disk_reserved = single_buffer && self.disk_funding_bytes > 0;
+        let disk_reserved = disk.is_some();
         // At most max_requests range tasks coexist. Their fixed metadata pool
         // is admitted atomically with the window and shared, not re-reserved for
         // each hole/task turnover. Clones keep it funded through task cancellation.
@@ -395,7 +407,7 @@ impl Filesystem {
                 }
                 next += amount as u64;
                 let mut owner = charge.split((if single_buffer { 1 } else { 2 }) * amount);
-                let disk_charge = (disk_reserved && disk.is_some())
+                let disk_charge = disk_reserved
                     .then(|| charge.split(read::disk_window_admission(at, next, snapshot.size)));
                 let disk = disk.clone();
                 let node = fill.node().clone();

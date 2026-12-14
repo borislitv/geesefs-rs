@@ -105,6 +105,10 @@ that every natural metadata request is avoidable. `io_review` covers cold lookup
 sharing, cancellation, stale absence, delimiter order, RO admission, contradictory
 ETags, delayed recovery, independent reads and flush progress. Duplicate concurrent
 directory LISTs remain a separate question from per-name cold lookup sharing.
+The SDK controls exercise opaque continuations, legal dot-prefixed names and
+resuming a permitted parent LIST when an exact child probe is denied. Writer
+controls cover a revoked DELETE, a pinned generation under pressure, multipart
+and single-part flushes with a constrained metadata budget.
 The public Go comparison also preserves Rust's stronger permission/getattr
 freshness instead of copying stale reference behavior.
 

@@ -28,6 +28,12 @@ work. An exact-key cache does not model a partial read interval, a namespace
 generation or an enqueue fence. Use standard ordered ranges for non-overlapping
 extents and active chunks, without an additional cache engine or retention tier.
 
+Share immutable dirty extent trees through the standard library's
+[`Arc::get_mut`](https://doc.rust-lang.org/std/sync/struct.Arc.html#method.get_mut)
+and `BTreeMap`. `Arc::make_mut` cannot fail admission before duplicating a
+shared tree. Charge the copy explicitly only when a live snapshot still owns
+the previous tree. Keep the existing `MetadataCharge` with each backing.
+
 ## Aggregate disk-cache funding — 2026-11-15
 
 Retain MIT-licensed Tokio 1.54.1 and the existing `Reservation::merge` adapter over

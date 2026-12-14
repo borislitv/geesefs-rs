@@ -50,9 +50,79 @@ fn metadata_limit_rejects_invalid_sizes_and_accepts_multi_gib_totals() {
 }
 
 #[tokio::test]
+async fn independent_flushes_can_share_a_single_snapshots_worth_of_headroom() {
+    use futures_util::FutureExt;
+    use std::sync::atomic::Ordering;
+
+    let store = MemoryStore::new();
+    let mut config = limited(1140 * 1024);
+    config.max_flushers = 3;
+    config.enable_mtime = false;
+    config.enable_perms = false;
+    let fs = Filesystem::new(config, store.clone()).unwrap();
+    for key in ["a", "b", "c"] {
+        let file = fs
+            .create(1, key, libc::S_IFREG | 0o600, None, 0)
+            .await
+            .unwrap();
+        for i in 0..1024 {
+            fs.write(file.ino, i * 2, key.as_bytes()).await.unwrap();
+        }
+    }
+    let (seen, release) = store.pause_put();
+    let mut sweep = Box::pin(fs.flush_all());
+    assert!(sweep.as_mut().now_or_never().is_none());
+    seen.await.unwrap();
+    release.send(()).unwrap();
+    sweep.await.unwrap();
+    assert_eq!(store.put_calls.load(Ordering::Relaxed), 3);
+    for key in ["a", "b", "c"] {
+        let expected = [key.as_bytes()[0], 0].repeat(1024);
+        assert_eq!(store.bytes(key), &expected[..2047]);
+    }
+}
+
+#[tokio::test]
+async fn sparse_multipart_sweep_cannot_exhaust_credit_after_begin_upload() {
+    let store = MemoryStore::new();
+    let mut config = limited(1280 * 1024);
+    config.enable_mtime = false;
+    config.enable_perms = false;
+    config.max_flushers = 2;
+    let fs = Filesystem::new(config, store.clone()).unwrap();
+    for key in ["a", "b"] {
+        let file = fs
+            .create(1, key, libc::S_IFREG | 0o600, None, 0)
+            .await
+            .unwrap();
+        for i in 0..1024 {
+            fs.write(file.ino, i * 8192, key.as_bytes()).await.unwrap();
+        }
+    }
+    let (seen, release) = store.pause_part();
+    let sweep = tokio::spawn(async move { fs.shutdown().await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), seen)
+        .await
+        .unwrap()
+        .unwrap();
+    release.send(()).unwrap();
+    sweep.await.unwrap().unwrap();
+    assert_eq!(store.pending_uploads(), 0);
+    assert_eq!(store.upload_sizes.lock().unwrap().len(), 2);
+    for key in ["a", "b"] {
+        let mut expected = vec![0; 1023 * 8192 + 1];
+        expected
+            .iter_mut()
+            .step_by(8192)
+            .for_each(|byte| *byte = key.as_bytes()[0]);
+        assert_eq!(store.bytes(key), expected);
+    }
+}
+
+#[tokio::test]
 async fn disjoint_sparse_writes_fit_without_a_second_extent_map() {
     let store = MemoryStore::new();
-    let fs = Filesystem::new(limited(192 * 1024), store).unwrap();
+    let fs = Filesystem::new(limited(192 * 1024), store.clone()).unwrap();
     let node = fs
         .create(1, "sparse", libc::S_IFREG | 0o600, None, 0)
         .await
@@ -64,6 +134,71 @@ async fn disjoint_sparse_writes_fit_without_a_second_extent_map() {
     fs.write(node.ino, 2044, b"four").await.unwrap();
     assert_eq!(node.attr().size, 2048);
     assert!(fs.metadata_usage().charged < 192 * 1024);
+    assert_eq!(
+        fs.read(node.ino, 2043, 5).await.unwrap().as_slice(),
+        b"\0four"
+    );
+    let before = fs.metadata_usage().charged;
+    let held = geesefs_rs::read::snapshot(&node).unwrap();
+    assert!(matches!(
+        fs.write(node.ino, 0, b"b").await,
+        Err(Error::Fs(libc::ENOMEM))
+    ));
+    assert_eq!(fs.read(node.ino, 0, 3).await.unwrap().as_slice(), b"a\0a");
+    fs.fsync(node.ino).await.unwrap();
+    let mut expected = b"a\0".repeat(1022);
+    expected.extend_from_slice(b"four");
+    assert_eq!(store.bytes("sparse"), expected);
+    assert!(fs.metadata_usage().charged >= before);
+    drop(held);
+    assert!(fs.metadata_usage().charged < before);
+}
+
+#[tokio::test]
+async fn lookahead_does_not_admit_metadata_for_a_discarded_entry() {
+    for directory in [false, true] {
+        let store = MemoryStore::new();
+        store
+            .page_size
+            .store(1, std::sync::atomic::Ordering::Relaxed);
+        store.seed("pkg-000", b"first");
+        metadata_object(&store, "pkg-001", 1024);
+        if directory {
+            store.seed("pkg/child", b"child");
+        }
+        let mut config = limited(16 * 1024);
+        config.stat_cache_ttl = std::time::Duration::ZERO;
+        let fs = Filesystem::new(config, store).unwrap();
+        let page = fs.directory_chunk(1, "", 1).await.unwrap();
+        assert_eq!(page[0].name, if directory { "pkg" } else { "pkg-000" });
+        assert!(matches!(
+            fs.directory_chunk(1, "pkg-000", 1).await,
+            Err(Error::Fs(libc::ENOMEM))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn cold_lookups_charge_each_active_name_once_until_cancellation() {
+    use futures_util::FutureExt;
+
+    let store = MemoryStore::new();
+    let fs = Filesystem::new(limited(16 * 1024), store.clone()).unwrap();
+    let initial = fs.metadata_usage().charged;
+    *store.head_gate.lock().unwrap() = Some(std::sync::Arc::new(tokio::sync::Semaphore::new(0)));
+    let name = "a".repeat(250);
+    let mut first = Box::pin(fs.lookup(1, &name));
+    assert!(first.as_mut().now_or_never().is_none());
+    let charged = fs.metadata_usage().charged;
+    assert!(charged >= initial + name.len());
+    let mut second = Box::pin(fs.lookup(1, &name));
+    assert!(second.as_mut().now_or_never().is_none());
+    assert_eq!(fs.metadata_usage().charged, charged);
+    let mut other = Box::pin(fs.lookup(1, "other"));
+    assert!(other.as_mut().now_or_never().is_none());
+    assert!(fs.metadata_usage().charged > charged);
+    drop((first, second, other));
+    assert_eq!(fs.metadata_usage().charged, initial);
 }
 
 #[tokio::test]

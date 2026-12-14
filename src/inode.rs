@@ -1,6 +1,6 @@
 use std::{
     collections::BTreeMap,
-    sync::{Mutex, atomic::AtomicU64},
+    sync::{Arc, Mutex, atomic::AtomicU64},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -26,11 +26,76 @@ pub struct Extent {
     pub version: u64,
 }
 
+type ExtentMap = BTreeMap<u64, Extent>;
+
+struct ExtentBacking {
+    map: ExtentMap,
+    charge: MetadataCharge,
+}
+
+/// A read, upload or SDK retry shares one immutable, fully charged generation.
+/// Only a concurrent mutation needs to admit a second tree.
+#[derive(Clone, Default)]
+pub struct Extents(Option<Arc<ExtentBacking>>);
+
+impl std::ops::Deref for Extents {
+    type Target = ExtentMap;
+
+    fn deref(&self) -> &ExtentMap {
+        static EMPTY: ExtentMap = BTreeMap::new();
+        self.0.as_ref().map_or(&EMPTY, |tree| &tree.map)
+    }
+}
+
+impl Extents {
+    fn bytes(entries: usize) -> usize {
+        size_of::<ExtentBacking>()
+            + 2 * size_of::<usize>()
+            + entries * (size_of::<(u64, Extent)>() + LINKS)
+    }
+
+    pub(crate) fn edit(
+        &mut self,
+        budget: &MetadataBudget,
+        growth: usize,
+        edit: impl FnOnce(&mut ExtentMap),
+    ) -> Result<()> {
+        if self.is_empty() && growth == 0 {
+            return Ok(());
+        }
+        let bytes = Self::bytes(self.len() + growth);
+        let tree = if let Some(tree) = self.0.as_mut().and_then(Arc::get_mut) {
+            tree.charge.resize(bytes)?;
+            tree
+        } else {
+            let charge = budget.charge(bytes)?;
+            let tree = Arc::new(ExtentBacking {
+                map: (**self).clone(),
+                charge,
+            });
+            Arc::get_mut(self.0.insert(tree)).expect("freshly allocated extent tree")
+        };
+        edit(&mut tree.map);
+        if tree.map.is_empty() {
+            self.clear();
+        } else {
+            let used = Self::bytes(tree.map.len());
+            debug_assert!(used <= bytes);
+            tree.charge.resize(used).expect("admitted extent edit");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.0 = None;
+    }
+}
+
 #[derive(Default)]
 pub struct WriterState {
     /// Backing object after a known copy, before a retryable rename is published.
     pub data_key: Option<crate::metadata_budget::SharedKey>,
-    pub extents: BTreeMap<u64, Extent>,
+    pub extents: Extents,
     pub(crate) pending_upload: Option<std::sync::Arc<crate::write::PendingUpload>>,
     pub truncate_version: u64,
     pub cuts: BTreeMap<u64, u64>,
@@ -40,7 +105,7 @@ pub struct WriterState {
 // Borrowed reads never allocate, and no mutable reference to this value escapes.
 static EMPTY_WRITER: WriterState = WriterState {
     data_key: None,
-    extents: BTreeMap::new(),
+    extents: Extents(None),
     pending_upload: None,
     truncate_version: 0,
     cuts: BTreeMap::new(),
@@ -168,7 +233,6 @@ impl State {
                     key.capacity() + std::mem::size_of::<(String, std::time::Instant)>() + LINKS
                 })
                 .sum::<usize>()
-            + self.extents.len() * (std::mem::size_of::<(u64, Extent)>() + LINKS)
             + self.cuts.len() * (std::mem::size_of::<(u64, u64)>() + LINKS)
     }
 

@@ -648,19 +648,6 @@ pub fn snapshot(node: &Inode) -> Result<Snapshot> {
     if state.deleted {
         return Err(Error::Fs(libc::ENOENT));
     }
-    let charge = state
-        .metadata_budget()
-        .charge_with(|| 4 * state.metadata_bytes())?;
-    let mut snapshot = Snapshot {
-        metadata_charge: charge,
-        key: state.data_key.as_ref().unwrap_or(&state.key).clone(),
-        size: state.size,
-        version: state.version,
-        remote: state.remote.clone(),
-        visible: state.visible_remote_size,
-        extents: state.extents.clone(),
-        metadata: state.metadata.clone(),
-    };
-    snapshot.settle_metadata()?;
-    Ok(snapshot)
+    let key = state.data_key.as_ref().unwrap_or(&state.key).clone();
+    Snapshot::capture(&state, key, state.size)
 }

@@ -8,6 +8,7 @@ use crate::{
     config::Config,
     error::{Error, Result},
     inode::{Extent, Extents, Inode, State},
+    metadata_budget::{MetadataCharge, SharedKey, encoded_attribute_bytes},
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -150,8 +151,8 @@ pub fn truncate(state: &mut State, size: u64) -> Result<()> {
 }
 
 pub struct Snapshot {
-    pub(crate) metadata_charge: crate::metadata_budget::MetadataCharge,
-    pub(crate) key: crate::metadata_budget::SharedKey,
+    metadata_charge: MetadataCharge,
+    pub(crate) key: SharedKey,
     pub(crate) size: u64,
     pub(crate) version: u64,
     pub(crate) remote: Option<CachedRemote>,
@@ -161,6 +162,24 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    pub(crate) fn capture(state: &State, key: SharedKey, size: u64) -> Result<Self> {
+        // Cuts, negative lookups and writer bookkeeping stay on the inode.
+        // The key, attributes, remote and extent tree are already charged owners.
+        let metadata_charge = state
+            .metadata_budget()
+            .charge_with(|| Self::bytes_for(state.remote.as_ref()))?;
+        Ok(Self {
+            metadata_charge,
+            key,
+            size,
+            version: state.version,
+            remote: state.remote.clone(),
+            visible: state.visible_remote_size,
+            extents: state.extents.clone(),
+            metadata: state.metadata.clone(),
+        })
+    }
+
     pub fn key(&self) -> &str {
         &self.key
     }
@@ -173,44 +192,28 @@ impl Snapshot {
     pub fn remote(&self) -> Option<&crate::backend::metadata::RemoteRecord> {
         self.remote.as_deref()
     }
-    fn set_remote(
-        &mut self,
-        remote: CachedRemote,
-        credit: &mut crate::metadata_budget::MetadataCharge,
-    ) -> Result<()> {
-        let previous = self.remote.replace(remote);
-        let result = self
-            .metadata_charge
-            .ensure_from(self.metadata_bytes(), credit);
-        if result.is_err() {
-            self.remote = previous;
-        }
-        result?;
-        self.settle_metadata()
+    fn set_remote(&mut self, remote: CachedRemote, credit: &mut MetadataCharge) -> Result<()> {
+        let bytes = Self::bytes_for(Some(&remote));
+        self.metadata_charge.ensure_from(bytes, credit)?;
+        self.metadata_charge.resize(bytes)?;
+        self.remote = Some(remote);
+        Ok(())
     }
-    fn metadata_bytes(&self) -> usize {
+    fn bytes_for(remote: Option<&CachedRemote>) -> usize {
         std::mem::size_of::<Self>()
             // One transient conditional-read DTO per snapshot, not another
             // retained metadata map or another charge for the shared baseline.
-            + self.remote.as_ref().map_or(0, |remote| std::mem::size_of::<ObjectHead>() + remote.etag.len())
+            + remote.map_or(0, |remote| size_of::<ObjectHead>() + remote.etag.len())
     }
-    pub(crate) fn settle_metadata(&mut self) -> Result<()> {
-        if !self.metadata_charge.budget().enabled() {
-            return Ok(());
-        }
-        let bytes = self.metadata_bytes();
-        if bytes > self.metadata_charge.bytes() {
-            return Err(Error::Fs(libc::ENOMEM));
-        }
-        // Settlement never attempts late admission after a copy was built.
-        self.metadata_charge.resize(bytes)
+    fn metadata_bytes(&self) -> usize {
+        Self::bytes_for(self.remote.as_ref())
     }
     pub(crate) fn try_clone(&self) -> Result<Self> {
         let charge = self
             .metadata_charge
             .budget()
-            .charge_with(|| 2 * self.metadata_bytes())?;
-        let mut snapshot = Self {
+            .charge_with(|| self.metadata_bytes())?;
+        Ok(Self {
             metadata_charge: charge,
             key: self.key.clone(),
             size: self.size,
@@ -219,9 +222,7 @@ impl Snapshot {
             visible: self.visible,
             extents: self.extents.clone(),
             metadata: self.metadata.clone(),
-        };
-        snapshot.settle_metadata()?;
-        Ok(snapshot)
+        })
     }
 }
 
@@ -243,6 +244,69 @@ pub(crate) struct PendingUpload {
 // Responses beyond this bound require additional admission and can fail without
 // acknowledging durability; no finite reservation promises arbitrary HEAD data.
 const COMMIT_ETAG_SLACK: usize = 1024;
+const RECEIPT_BYTES: usize = 16;
+const RECEIPT_HEX_LEN: usize = 2 * RECEIPT_BYTES;
+
+fn upload_plan_bytes(snapshot: usize, encoding: usize, projections: usize) -> usize {
+    (3 * (snapshot + encoding)).max(projections + 2 * encoding) + 1024
+}
+
+fn pending_bytes(key: &str, receipt_capacity: usize) -> usize {
+    size_of::<PendingUpload>() + key.len() + receipt_capacity
+}
+
+/// A sparse writer must not consume the last space for its own next serial
+/// snapshot and upload. Hold this allowance only during extent growth. It is
+/// not a permanent reservation against other users of the mount-wide quota.
+pub(crate) fn write_headroom(state: &State, config: &Config) -> Result<MetadataCharge> {
+    state.metadata_budget().charge_with(|| {
+        let snapshot = Snapshot::bytes_for(state.remote.as_ref());
+        let mut encoding = state.metadata.encoding_bytes();
+        const U32_DIGITS: usize = u32::MAX.ilog10() as usize + 1;
+        const U64_DIGITS: usize = u64::MAX.ilog10() as usize + 1;
+        // Existing remote objects can lack the attributes added by prepare_metadata.
+        for (enabled, key, digits) in [
+            (config.enable_perms, &config.uid_attr, U32_DIGITS),
+            (config.enable_perms, &config.gid_attr, U32_DIGITS),
+            (
+                config.enable_perms || config.specials_enabled(),
+                &config.mode_attr,
+                U32_DIGITS,
+            ),
+            (
+                config.specials_enabled() && state.rdev != 0,
+                &config.rdev_attr,
+                U32_DIGITS,
+            ),
+            (config.enable_mtime, &config.mtime_attr, U64_DIGITS),
+        ] {
+            if enabled {
+                let old = state
+                    .metadata
+                    .get(key)
+                    .map_or(0, |v| encoded_attribute_bytes(key, v.len()));
+                encoding += encoded_attribute_bytes(key, digits).saturating_sub(old);
+            }
+        }
+        // Two shared snapshots, pending receipt, request maps and two ordinary
+        // HEAD projections. Larger actual responses still need independent admission.
+        let projection = Inode::metadata_estimate("", Some(&ObjectHead::default()))
+            + COMMIT_ETAG_SLACK
+            + encoded_attribute_bytes(UPLOAD_RECEIPT, RECEIPT_HEX_LEN)
+            + encoding;
+        let key = state.data_key.as_ref().unwrap_or(&state.key);
+        let put = upload_plan_bytes(snapshot, encoding, 2 * projection)
+            + pending_bytes(key, RECEIPT_HEX_LEN);
+        let patch = if config.enable_patch || config.prefer_patch_uploads {
+            patch_plan_bytes(snapshot, encoding, state.extents.len() + 3)
+                + state.remote.as_ref().map_or(0, CachedRemote::bytes)
+                + COMMIT_ETAG_SLACK
+        } else {
+            0
+        };
+        2 * snapshot + put.max(patch)
+    })
+}
 
 fn canonical_metadata(
     wire: &HashMap<String, String>,
@@ -354,32 +418,19 @@ pub fn snapshot(node: &Inode, config: &Config) -> Result<Option<Snapshot>> {
             "geesefs-upload-receipt is reserved for upload provenance".into(),
         ));
     }
-    let charge = state
-        .metadata_budget()
-        .charge_with(|| 2 * state.metadata_bytes())?;
-    let mut snapshot = Snapshot {
-        metadata_charge: charge,
-        key: if state.mode & libc::S_IFMT == libc::S_IFDIR && !state.key.is_empty() {
-            let key = state.data_key.as_ref().unwrap_or(&state.key);
-            let mut key_charge = state.metadata_budget().charge(key.len() + 1 + 128)?;
-            let value = format!("{key}/");
-            crate::metadata_budget::SharedKey::from_admitted(value, &mut key_charge)?
-        } else {
-            state.data_key.as_ref().unwrap_or(&state.key).clone()
-        },
-        size: if state.mode & libc::S_IFMT == libc::S_IFREG {
-            state.size
-        } else {
-            0
-        },
-        version: state.version,
-        remote: state.remote.clone(),
-        visible: state.visible_remote_size,
-        extents: state.extents.clone(),
-        metadata: state.metadata.clone(),
+    let key = state.data_key.as_ref().unwrap_or(&state.key);
+    let key = if state.mode & libc::S_IFMT == libc::S_IFDIR && !state.key.is_empty() {
+        let mut key_charge = state.metadata_budget().charge(key.len() + 1 + 128)?;
+        SharedKey::from_admitted(format!("{key}/"), &mut key_charge)?
+    } else {
+        key.clone()
     };
-    snapshot.settle_metadata()?;
-    Ok(Some(snapshot))
+    let size = if state.mode & libc::S_IFMT == libc::S_IFREG {
+        state.size
+    } else {
+        0
+    };
+    Snapshot::capture(&state, key, size).map(Some)
 }
 
 pub fn overlay(snapshot: &Snapshot, start: u64, data: &mut [u8]) {
@@ -457,11 +508,13 @@ pub(crate) async fn flush_locked_before(
     loop {
         // Keep request-map copies charged until the operation completes or is
         // cancelled. The durable receipt has its own, longer-lived owner.
-        let mut request_metadata = snapshot.metadata_charge.budget().charge_with(|| {
-            3 * (snapshot.metadata_bytes() + snapshot.metadata.encoding_bytes()) + 1024
-        })?;
+        let budget = snapshot.metadata_charge.budget();
+        let encoding = budget.estimate(|| snapshot.metadata.encoding_bytes());
+        let plan =
+            |projections| upload_plan_bytes(snapshot.metadata_bytes(), encoding, projections);
+        let mut request_metadata = budget.charge_with(|| plan(0))?;
         let upload_size = if bootstrap { prefix } else { snapshot.size };
-        let mut random = [0u8; 16];
+        let mut random = [0u8; RECEIPT_BYTES];
         getrandom::fill(&mut random).map_err(|_| Error::Fs(libc::EIO))?;
         let receipt = random
             .iter()
@@ -476,9 +529,7 @@ pub(crate) async fn flush_locked_before(
         let projection_bytes = request_metadata
             .budget()
             .estimate(|| 2 * (Inode::metadata_estimate("", Some(&expected)) + COMMIT_ETAG_SLACK));
-        let required = request_metadata
-            .budget()
-            .estimate(|| projection_bytes + 2 * snapshot.metadata.encoding_bytes() + 1024);
+        let required = budget.estimate(|| plan(projection_bytes));
         if required > request_metadata.bytes() {
             request_metadata.resize(required)?;
         }
@@ -488,9 +539,7 @@ pub(crate) async fn flush_locked_before(
             &mut request_metadata,
         )?;
         let progress_credit = request_metadata.take(projection_bytes)?;
-        let pending_charge = snapshot.metadata_charge.budget().charge(
-            std::mem::size_of::<PendingUpload>() + snapshot.key.len() + receipt.capacity(),
-        )?;
+        let pending_charge = budget.charge(pending_bytes(&snapshot.key, receipt.capacity()))?;
         let pending = Arc::new(PendingUpload {
             _metadata_charge: pending_charge,
             key: snapshot.key.clone(),
@@ -917,6 +966,10 @@ async fn refresh_conflict(
     Ok(())
 }
 
+fn patch_plan_bytes(snapshot: usize, encoding: usize, extents: usize) -> usize {
+    3 * (snapshot + encoding) + 4096 + (extents + 1) * size_of::<(u64, u64)>()
+}
+
 async fn patch_snapshot(
     store: &Arc<dyn Store>,
     node: &Inode,
@@ -927,9 +980,11 @@ async fn patch_snapshot(
     before: &mut Option<&mut BeforeMutation<'_>>,
 ) -> Result<Option<CachedRemote>> {
     let mut patch_metadata = snapshot.metadata_charge.budget().charge_with(|| {
-        3 * (snapshot.metadata_bytes() + snapshot.metadata.encoding_bytes())
-            + 4096
-            + (snapshot.extents.len() + 1) * size_of::<(u64, u64)>()
+        patch_plan_bytes(
+            snapshot.metadata_bytes(),
+            snapshot.metadata.encoding_bytes(),
+            snapshot.extents.len(),
+        )
     })?;
     let remote = snapshot.remote.as_ref().expect("PATCH eligibility").clone();
     // Dirty extents and a growing zero tail are the only requested mutations.

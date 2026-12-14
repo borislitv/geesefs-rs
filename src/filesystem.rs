@@ -1155,6 +1155,11 @@ impl Filesystem {
         if ns.is_moving(&state.key) || ns.is_deleting(&state.key) {
             return Err(self.again("write_binding_busy"));
         }
+        let _headroom = if self.metadata.enabled() && !bytes.is_empty() {
+            Some(write::write_headroom(&state, &self.config)?)
+        } else {
+            None
+        };
         write::insert_extent(&mut state, offset, block)?;
         ns.track_dirty(node.ino, &state);
         Ok(bytes.len())

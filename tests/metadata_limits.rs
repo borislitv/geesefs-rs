@@ -155,6 +155,52 @@ async fn disjoint_sparse_writes_fit_without_a_second_extent_map() {
 }
 
 #[tokio::test]
+async fn sparse_growth_stops_before_it_strands_already_accepted_bytes() {
+    for existing in [false, true] {
+        let store = MemoryStore::new();
+        let fs = Filesystem::new(limited(192 * 1024), store.clone()).unwrap();
+        let file = if existing {
+            store.seed("sparse", b"ab");
+            fs.lookup(1, "sparse").await.unwrap()
+        } else {
+            fs.create(1, "sparse", libc::S_IFREG | 0o600, None, 0)
+                .await
+                .unwrap()
+        };
+        let mut expected = Vec::new();
+        for i in 0..2048 {
+            let byte = (i % 251) as u8;
+            match fs.write(file.ino, i * 2, &[byte]).await {
+                Ok(1) => {
+                    expected.resize((i * 2) as usize, 0);
+                    expected.push(byte);
+                }
+                Err(Error::Fs(libc::ENOMEM)) => break,
+                other => panic!("unexpected sparse write: {other:?}"),
+            }
+        }
+        assert!((2047..4095).contains(&expected.len()));
+        if existing {
+            expected[1] = b'b';
+        }
+        assert_eq!(file.attr().size, expected.len() as u64);
+        let read = fs.read(file.ino, 0, expected.len()).await;
+        let sync = fs.fsync(file.ino).await;
+        assert!(
+            read.is_ok() && sync.is_ok(),
+            "{} bytes charged, read={:?}, fsync={sync:?}",
+            fs.metadata_usage().charged,
+            read.err()
+        );
+        assert_eq!(read.unwrap().as_slice(), expected);
+        assert_eq!(store.bytes("sparse"), expected);
+        fs.write(file.ino, 0, b"next").await.unwrap();
+        fs.fsync(file.ino).await.unwrap();
+        assert_eq!(&store.bytes("sparse")[..4], b"next");
+    }
+}
+
+#[tokio::test]
 async fn lookahead_does_not_admit_metadata_for_a_discarded_entry() {
     for directory in [false, true] {
         let store = MemoryStore::new();

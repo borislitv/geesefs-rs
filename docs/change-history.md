@@ -32,6 +32,10 @@ kernel frame to repeat LIST. Keep real FORGET ownership and original TTLs.
 Overlapping cursors used to duplicate even the first cold LIST. Share the
 in-flight page key and revalidate each remainder on wake-up.
 
+Under an explicit metadata limit, disjoint writes could exhaust even the space
+needed to read or flush that file. Check serial upload headroom before accepting
+the write. Charge snapshots by their own retained fields instead of inode size.
+
 ## v0.1.23: keep validated L2 reads available during slow population
 
 A background spill waits for Foyer's flush and reclaim work across the store.

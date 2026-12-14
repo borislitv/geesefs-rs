@@ -18,6 +18,12 @@ Keep `system-allocator` as a build-compatible no-op.
 The [S3 SDK 1.155.0](https://docs.rs/crate/aws-sdk-s3/1.155.0/features) default HTTPS
 client already selects Smithy's Rustls/AWS-LC connector. Its separate `rustls`
 feature brings in legacy Hyper 0.14; no caller selects that connector.
+For signed S3 extensions use the existing [reqwest 0.12.28](https://docs.rs/reqwest/0.12.28/reqwest/struct.ClientBuilder.html#method.tls_built_in_native_certs)
+(MIT OR Apache-2.0) with the same native roots as Smithy. WebPKI-only trust
+rejected a private CA accepted by SDK HEAD. Disable bundled roots on this path
+so a custom CA bundle is not silently augmented. Keep the separate IAM client
+on its original bundled roots. No custom verifier or new certificate parser.
+
 Keep the supported fuser 0.18 transport. Foyer Storage 0.22.6 unconditionally
 requires fs4 0.13, and Foyer Memory requires foyer-intrusive-collections 0.10.0-dev.
 Neither fs2 nor the original intrusive-collections satisfies those package contracts.

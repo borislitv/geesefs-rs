@@ -1,4 +1,4 @@
-//! Bounded schema adapter only. HTTP extension signing/fallback is not yet wired.
+//! Bounded schema adapter. The S3 client owns signing, transport and fallback.
 use std::collections::BTreeMap;
 
 use quick_xml::{Reader, events::Event};

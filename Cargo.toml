@@ -46,7 +46,7 @@ crc32fast = "1"
 libc = "0.2"
 rustix = { version = "=1.1.5", features = ["process", "fs", "param"] }
 stats_alloc = "=0.1.10"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "gzip"] }
 clap = { version = "4", features = ["derive"] }
 moka = { version = "=0.12.16", features = ["sync"] }
 lru = "=0.19.0"

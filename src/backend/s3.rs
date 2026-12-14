@@ -32,6 +32,19 @@ use crate::{
 
 const READ_CHUNK_BYTES: usize = crate::read::READ_BLOCK_BYTES;
 
+fn extension_client(timeout: Duration, insecure: bool) -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        // Follow the SDK's native S3 trust store, including SSL_CERT_FILE.
+        .tls_built_in_webpki_certs(false)
+        .tls_built_in_native_certs(!insecure)
+        .danger_accept_invalid_certs(insecure)
+        .timeout(timeout)
+        .gzip(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| Error::Config("extension HTTP client initialization failed".into()))
+}
+
 // The extension uses reqwest because the SDK cannot execute ext-v1. Keep this
 // narrow adapter Go-like: throttling gets seconds of jittered backoff, not the
 // ordinary transport-error millisecond delay. SDK operations own their retries.
@@ -881,12 +894,7 @@ impl S3 {
             cache_opaque_auth: false,
             cache_scope: None,
             extension_attempts,
-            extension_http: reqwest::Client::builder()
-                .timeout(read_timeout)
-                .gzip(true)
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .map_err(|_| Error::Config("extension HTTP client initialization failed".into()))?,
+            extension_http: extension_client(read_timeout, false)?,
         })
     }
 
@@ -983,13 +991,7 @@ impl S3 {
         self.client = Client::from_conf(builder.build());
         self.read_timeout = config.http_timeout;
         self.extension_attempts = config.sdk_max_retries + 1;
-        self.extension_http = reqwest::Client::builder()
-            .danger_accept_invalid_certs(config.no_verify_ssl)
-            .timeout(config.http_timeout)
-            .redirect(reqwest::redirect::Policy::none())
-            .gzip(true)
-            .build()
-            .map_err(|_| Error::Config("extension HTTP client initialization failed".into()))?;
+        self.extension_http = extension_client(config.http_timeout, config.no_verify_ssl)?;
         self.multipart_age =
             (!config.read_only() && !config.no_expire_multipart).then_some(config.multipart_age);
         self.copy_threshold = Some(config.multipart_copy_threshold * 1024 * 1024);

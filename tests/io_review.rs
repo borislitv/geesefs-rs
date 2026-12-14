@@ -25,6 +25,14 @@ const MIB: usize = 1024 * 1024;
 const DEADLINE: Duration = Duration::from_secs(5);
 
 #[tokio::test]
+async fn uninstrumented_library_client_does_not_advertise_zero_heap() {
+    let fs = MemoryStore::new().filesystem(32);
+    let text = geesefs_rs::metrics::render(&fs).unwrap();
+    assert!(!text.contains("geesefs_system_requested_bytes"));
+    assert!(geesefs_rs::metrics::allocation_stats()["allocated_bytes"].is_null());
+}
+
+#[tokio::test]
 async fn sdk_ext_v1_listing_keeps_the_directory() {
     let server = Server::http("127.0.0.1:0").unwrap();
     let mut config = MemoryStore::config(64);

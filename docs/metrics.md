@@ -258,6 +258,9 @@ traffic valid. A reader without complete measurements contributes neither operan
 
 Older jemalloc page and size-class gauges have no system-allocator equivalents.
 Do not zero-fill missing series or splice them into requested-byte histories.
+Library users must register `stats_alloc::INSTRUMENTED_SYSTEM` as their global
+allocator to measure process-wide Rust requests. An untouched provider returns
+null from `allocation_stats()` and contributes no requested-byte gauge.
 
 Namespace cardinality is not metadata heap size. Negative-entry contents and
 directory page contents are not scanned. Allocator observations reuse the

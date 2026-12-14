@@ -60,6 +60,11 @@ request can deadlock that request. Generation checks still apply before reuse.
 While the producer is still admitting its complete window, followers instead wait
 without output permits so they cannot consume the producer's required capacity.
 
+Only required overlap makes a reader subscribe. Clip optional coverage to the
+adjacent free interval before recording the admitted window. Followers seek the
+first covering published chunk by offset, verify contiguous coverage and pin
+immutable slices before releasing the mutex for composition.
+
 Read-ahead remains bounded by the existing byte/task budget. A per-handle bounded
 planned-interval hint avoids sliding an entire speculative window on every small
 sequential read. It is not proof of cache coverage: required bytes always consult
@@ -74,6 +79,13 @@ entire earlier file prefix as already planned.
 The first eligible validated source fill starts a proven-new deferred tier.
 Existing inventory recovers on attachment. Mere lookup, metrics scraping and
 writer flushes do not start or populate an unused fresh tier.
+
+During recovery fetch required spans only and skip optional population waits.
+Classify the immutable path outside locks; verify the key and generation after
+waits. Poll each admitted Foyer load once inline: an immediate miss can extend
+the current gap without a task switch. Transfer pending work and its permits to
+an owned task before yielding. A known missing prefix may start its GET while
+the next disk block is still pending. Only validated hits update recency.
 
 Populate from validated source chunks independently of RAM pressure. Split larger
 backings into records of at most 128 KiB without retaining a whole backing in the
@@ -129,9 +141,11 @@ Bounded approximate-recency/second-chance region selection and hot-record
 reinsertion use public library hooks. Some hits can be lost during best-effort
 recovery after reinsertion; returned bytes must still validate. Region reclamation
 is not a per-record LRU or a count of complete cached files. An optional enqueue
-waits on the store's flush and reclaim work, not a per-record write receipt. If
+shares one wait with records already admitted to the same batch. Seal the batch,
+enqueue every member, then wait on flush and reclaim work. This is not a
+per-record write receipt. If
 that wait lasts 30 seconds, the adapter reports a spill timeout and keeps serving
-validated hits. Each late wait keeps its original spill permit: more fills can
+validated hits. Each late wait keeps every original spill permit: more fills can
 be dropped under pressure, but do not queue unbounded native waits. Progress
 releases the permit without reopening the store. A persistent shortage of clean
 regions does not imply that existing records are unreadable.

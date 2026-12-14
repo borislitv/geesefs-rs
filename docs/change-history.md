@@ -5,6 +5,16 @@ and comparative performance remain **UNACCEPTED**. Detailed journals, failures,
 source/binary manifests and pre-cleanup documents stay in ignored evidence;
 measurement pages retain their original tables and source scopes.
 
+## Unreleased: namespace, reader and writer progress
+
+Separate wire and emitted directory order, reject stale absence, and share cold
+lookups. Reject read-only writes before copying, skip multipart expiry on RO and
+validate explicit response ETags. Clip speculative ranges, limit recovery traffic,
+overlap source gaps with disk work and group admitted spill fences. Seek sparse
+overlaps directly and finish independent flushes after a conflict. Use one SDK TLS
+connector and system allocation counters. Foyer remains the published 0.22.6;
+see [open work](next-work.md) for startup, recovery and acceptance limits.
+
 ## v0.1.23: keep validated L2 reads available during slow population
 
 A background spill waits for Foyer's flush and reclaim work across the store.

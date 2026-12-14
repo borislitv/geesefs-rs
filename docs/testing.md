@@ -101,9 +101,10 @@ timeout 180s cargo test --offline --locked --test metadata_coverage --test looku
 ```
 
 These are deterministic store-boundary controls, not wire retry counts or proof
-that every natural metadata request is avoidable. Separate released-source probes
-reproduce concurrent cold lookup EAGAIN and duplicate directory LIST. They remain
-open; complete-coverage reuse does not establish per-name/per-inode singleflight.
+that every natural metadata request is avoidable. `io_review` covers cold lookup
+sharing, cancellation, stale absence, delimiter order, RO admission, contradictory
+ETags, delayed recovery, independent reads and flush progress. Duplicate concurrent
+directory LISTs remain a separate question from per-name cold lookup sharing.
 The public Go comparison also preserves Rust's stronger permission/getattr
 freshness instead of copying stale reference behavior.
 

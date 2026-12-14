@@ -95,6 +95,14 @@ tombstones and move/delete leases prevent stale responses from resurrecting
 removed or renamed bindings. Pending operations remain retryable rather than
 pretending S3 copy/delete is an atomic POSIX rename.
 
+`src/filesystem/lookup.rs` binds a cold observation to parent, name and epoch.
+Only the live leader owns the in-flight entry. Waiters recheck the binding and
+TTL on completion or cancellation; mutations make their own probes. Positive
+and negative publication both check the binding, version, ETag and fetched time.
+An old miss cannot remove a newer inode or install a negative result over it.
+The ETag alone does not version metadata. Unrelated mutations need not invalidate
+a successful HEAD, but absence still requires the namespace epoch to match.
+
 Inode-number resolution uses a private Papaya weak index. A lookup upgrades its
 protected weak reference to an owned `Arc` before leaving the index; no pin spans
 an inode lock or await. Name bindings and canonical strong owners remain under
@@ -109,6 +117,13 @@ reconciles the current generation, preserving newer writes, failed/cancelled
 uploads and renamed descendants. Retiring a deleted identity cannot erase a
 recreated name's dirty owner. Rename pins/rekeys only bound source entries and
 their relevant subtree, rather than locking unrelated cached inodes.
+
+`src/filesystem/writer.rs` drains independent dirty files with at most
+`max_flushers` borrowed futures per sweep. Each commit still takes the inode
+gate and the mount-wide flush permit. Pending deletions exclude their subtrees;
+reconciliation errors precede write errors, which retain dirty-key order rather
+than completion order. `src/write.rs` seeks the only possible crossing predecessor
+and edits disjoint extents in place, retaining just the two boundary fragments.
 
 Local directory overlays seek directly between immediate children, skipping
 entire cached subtrees. Expired wide directories yield after at most 128 ordered
@@ -133,6 +148,12 @@ and any moved/deleted cached subtree, preserving fresh pages elsewhere. Epochs
 are read and changed under the namespace lock, independently of refreshed inode
 metadata. In-flight listings validate both epoch and name-to-inode binding before
 publication; move/delete leases invalidate on entry and on every completion path.
+
+`src/filesystem/listing.rs` compares the raw S3 high-water key with the last
+selected FUSE name before stopping. For example, `pkg.rpm` sorts before `pkg/`
+on the wire, but after `pkg` locally. If one continuation page cannot establish
+the order, probe the remaining ambiguous subtrees by exact prefix. Work is
+bounded by the boundary name, not the length of a run of `pkg-*` siblings.
 
 Cached pages validate every unconsumed child's binding, type and freshness. A
 FUSE frame resumes the same backend page but binary-searches past names already
@@ -210,12 +231,13 @@ All three lanes are carved from the requested payload limit:
 
 | Lane | Capacity | Purpose |
 | --- | --- | --- |
-| ingress | `max(total / 16, 1 MiB)` | Bounded callback input and read replies |
+| ingress | RO: zero; RW: `max(total / 16, 1 MiB)` | Bounded WRITE callback input |
 | flush | `2 * 5 MiB` | Reserved materialization/upload progress under dirty pressure |
 | data | `total - ingress - flush` | Persistent-tier funding, dirty extents and active/pinned payload |
 
 A 64 MiB configuration therefore provides 50 MiB data, 4 MiB ingress and 10 MiB
-flush. `effective_budgets()` reports these owner capacities and usage. No loan,
+flush on RW, or 54 MiB data, zero ingress and 10 MiB flush on RO.
+`effective_budgets()` reports these owner capacities and usage. No loan,
 revocation, cache-publication notification or upload/lending activity guard remains.
 Under data pressure, flush dirty data through the independent reserve and wait on
 the existing FIFO semaphore with a finite deadline. Cancellation drops the waiter
@@ -224,6 +246,12 @@ or cgroup memory bounds**. Metadata, SDK/runtime, allocator retention, clients a
 kernel caches require separate measurement.
 
 ## Reads, generations and cache
+
+`src/filesystem/reader.rs` executes the required and optional ranges selected by
+`read::ReadPlan`; `src/filesystem/disk.rs` owns eligibility, startup and L2 jobs.
+The SDK adapter rejects a response ETag contradicting If-Match before exposing
+body bytes. A missing ETag still requires the conditional request, exact length
+and Content-Range validation.
 
 `src/read.rs` derives a generation from local version and remote ETag. Overlapping
 fills of that generation share a bounded interval/watch notification; disjoint

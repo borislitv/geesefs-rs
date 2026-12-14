@@ -552,17 +552,21 @@ async fn unrelated_required_read_must_not_wait_for_speculative_tail() {
         *store.read_ranges.lock().unwrap(),
         [(4 * MIB as u64, 5 * MIB)]
     );
-    let mut second = tokio::spawn(async move { b.read(0, 4096).await });
+    // Finish the control before checking exact speculative coverage. Its
+    // blocking L2 qualification may otherwise hold the inode lock and cause
+    // the second reader to correctly fall back to required-only admission.
     let control = fs.open_file(ino, false).unwrap();
     let independently = timeout(Duration::from_secs(1), control.read(10 * MIB as u64, 4096))
         .await
         .unwrap()
         .unwrap();
     assert_eq!(independently.as_slice(), &[7; 4096]);
+    let mut second = tokio::spawn(async move { b.read(0, 4096).await });
     let ready = timeout(DEADLINE, &mut second).await;
     let blocked = ready.is_err();
     assert!(!first.is_finished());
-    assert!(store.read_ranges.lock().unwrap().contains(&(0, 4 * MIB)));
+    let ranges = store.read_ranges.lock().unwrap().clone();
+    assert!(ranges.contains(&(0, 4 * MIB)), "{ranges:?}");
     gate.add_permits(1);
     first.await.unwrap().unwrap();
     let second = match ready {

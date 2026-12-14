@@ -511,6 +511,16 @@ fn live_directory_handles_use_the_handle_budget_not_request_concurrency() {
             .map(|entry| entry.unwrap().file_name())
             .collect::<Vec<_>>();
         assert_eq!(names, ["file"]);
+        // Linux queues RELEASEDIR asynchronously. Verify actual handle retirement
+        // before unmount can abort the outstanding batch or destroy the adapter.
+        let root = fs.node(1).unwrap();
+        assert_eq!(root.state.lock().unwrap().opens, held.len() as u64);
+        drop(held);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while root.state.lock().unwrap().opens != 0 {
+            assert!(Instant::now() < deadline, "directory handles still pinned");
+            std::thread::yield_now();
+        }
     });
     assert_eq!(fs.node(1).unwrap().state.lock().unwrap().opens, 0);
 }

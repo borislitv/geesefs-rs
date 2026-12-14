@@ -81,6 +81,36 @@ async fn a_standard_listing_does_not_restart_cached_child_metadata_freshness() {
 }
 
 #[tokio::test]
+async fn sequential_remainders_do_not_refetch_new_pages_behind_popular_prefixes() {
+    let store = MemoryStore::new();
+    store.page_size.store(8, Ordering::Relaxed);
+    for i in 0..96 {
+        store.seed(&format!("{i:03}"), b"data");
+    }
+    let mut config = MemoryStore::config(16);
+    config.entry_limit = 33;
+    let fs = Filesystem::new(config, store.clone()).unwrap();
+    let mut after = String::new();
+    for start in (0..96).step_by(8) {
+        let page = fs.directory_chunk(1, &after, 8).await.unwrap();
+        assert_eq!(page.len(), 8);
+        let lists = store.list_calls.load(Ordering::Relaxed);
+        for i in 0..7 {
+            let last = format!("{:03}", start + i);
+            let remaining = fs.directory_remainder(1, &after, &last, 8).await.unwrap();
+            assert_eq!(remaining.entries[0].name, format!("{:03}", start + i + 1));
+            assert_eq!(
+                store.list_calls.load(Ordering::Relaxed),
+                lists,
+                "after {last}"
+            );
+        }
+        after = format!("{:03}", start + 7);
+    }
+    assert!(fs.namespace.lock().unwrap().nodes.len() <= 33);
+}
+
+#[tokio::test]
 async fn a_released_consumed_prefix_does_not_restart_the_remaining_backend_page() {
     let store = MemoryStore::new();
     for name in ["a", "b", "c", "d", "z"] {

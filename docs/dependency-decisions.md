@@ -77,6 +77,15 @@ The pinned [timer wheel](https://github.com/moka-rs/moka/blob/v0.12.16/src/commo
 explains the real-clock regression's maintenance allowance. Do not add a custom
 timer, background sweeper or cache replacement for this requirement.
 
+For streamed directory pages choose the supported
+[LRU policy](https://docs.rs/moka/0.12.16/moka/policy/struct.EvictionPolicy.html#method.lru).
+Frequency-based admission can reject the next page when old pages were read
+once per frame, repeating LIST even for the very next remainder. The pinned
+[release](https://github.com/moka-rs/moka/releases/tag/v0.12.16) includes the
+concurrent LRU removal fix. [Issue 617](https://github.com/moka-rs/moka/pull/617)
+describes time-to-idle and dropped access records; these pages instead have a
+fixed expiry and check freshness on use. Keep the same weight bound and TTL.
+
 Namespace compression remains research. LevelDB's public BSD-licensed
 [restart-prefix blocks](https://github.com/google/leveldb/blob/1.23/table/block_builder.cc)
 separate searchable prefix representation from block compression. Zstd 1.5.7's

@@ -709,6 +709,9 @@ impl Filesystem {
             metadata_slots: Arc::new(Semaphore::new(config.max_requests)),
             cold_lookups: lookup::Flights::default(),
             directory_pages: moka::sync::Cache::builder()
+                // Immediate reuse is the next kernel frame. TinyLFU can reject
+                // this page behind frequently accessed, already consumed ones.
+                .eviction_policy(moka::policy::EvictionPolicy::lru())
                 .max_capacity(config.entry_limit)
                 .weigher(|_, page: &Arc<DirectoryPage>| page.entries.len().max(1) as u32)
                 .expire_after(DirectoryPageExpiry {

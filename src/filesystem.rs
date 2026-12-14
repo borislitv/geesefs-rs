@@ -1251,6 +1251,9 @@ impl Filesystem {
         if directory && !self.directory_empty(node.ino, true).await? {
             return Err(Error::Fs(libc::ENOTEMPTY));
         }
+        // A cancelled PUT may already have replaced our conditional base. Use
+        // its receipt under the same flush gate, before recording DELETE intent.
+        write::reconcile_upload(&self.store, &node).await?;
         {
             let mut ns = self.lock_namespace();
             ns.begin_pending_delete(&key, node.ino)?;
@@ -1297,29 +1300,24 @@ impl Filesystem {
     }
 
     async fn delete_backing(&self, node: &Inode, key: &str, retry: bool) -> Result<()> {
-        let remote = node.state.lock().unwrap().remote.clone();
+        let Some(remote) = node.state.lock().unwrap().remote.clone() else {
+            // A local create or implicit directory owns no backend generation.
+            return Ok(());
+        };
+        if matches!(remote.etag.trim(), "" | "*") {
+            return Err(Error::Fs(libc::ESTALE));
+        }
         if retry {
             // An earlier attempt may already have applied. Check for absence
             // or replacement first; If-Match closes the subsequent HEAD race.
             match self.store.head(key).await {
                 Err(error) if not_found(&error) => return Ok(()),
                 Err(error) => return Err(error),
-                Ok(head)
-                    if remote
-                        .as_ref()
-                        .is_none_or(|old| old.etag != head.etag || old.size != head.size) =>
-                {
+                Ok(head) if remote.etag != head.etag || remote.size != head.size => {
                     return Err(Error::Fs(libc::ESTALE));
                 }
                 Ok(_) => {}
             }
-        }
-        let Some(remote) = remote else {
-            // No committed generation for a local file or implicit directory.
-            return self.store.delete(key).await;
-        };
-        if matches!(remote.etag.trim(), "" | "*") {
-            return Err(Error::Fs(libc::ESTALE));
         }
         match self.store.delete_if_match(key, &remote.etag).await {
             Err(error) if not_found(&error) => Ok(()),

@@ -135,7 +135,9 @@ An edit of a pinned generation first funds a private copy. A matching commit
 can release the live tree even if a reader still owns the snapshot. Charging
 this backing separately avoids a full-map admission for every narrow read.
 
-Unlink of a known object or marker sends its ETag on DELETE. After an ambiguous
+Unlink checks any outstanding upload receipt under the flush gate. A local create
+or implicit directory without a backing needs no backend DELETE. Unlink of a
+known object or marker sends its ETag on DELETE. After an ambiguous
 result, first HEAD the key: absence completes the intent, a changed ETag or size
 fails with ESTALE, and a matching observation still requires an atomic If-Match.
 A conflict invalidates clean metadata; an ambiguous dirty key stays pending and

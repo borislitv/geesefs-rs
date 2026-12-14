@@ -133,6 +133,9 @@ impl Store for AmbiguousCommit {
     async fn delete(&self, key: &str) -> Result<()> {
         self.inner.delete(key).await
     }
+    async fn delete_if_match(&self, key: &str, etag: &str) -> Result<()> {
+        self.inner.delete_if_match(key, etag).await
+    }
     async fn list(
         &self,
         prefix: &str,
@@ -147,6 +150,34 @@ async fn bounded<T>(future: impl std::future::Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(10), future)
         .await
         .expect("writer regression deadline")
+}
+
+#[tokio::test]
+async fn unlink_reconciles_an_applied_put_before_choosing_its_generation() {
+    bounded(async {
+        for existing in [false, true] {
+            let inner = MemoryStore::new();
+            let store = AmbiguousCommit::new(inner.clone());
+            let fs = Filesystem::new(MemoryStore::config(32), store).unwrap();
+            let file = if existing {
+                inner.seed("file", b"old");
+                fs.lookup(1, "file").await.unwrap()
+            } else {
+                fs.create(1, "file", libc::S_IFREG | 0o600, None, 0)
+                    .await
+                    .unwrap()
+            };
+            fs.write(file.ino, 0, b"new").await.unwrap();
+            assert!(fs.fsync(file.ino).await.is_err());
+            assert_eq!(inner.bytes("file"), b"new");
+            fs.unlink(1, "file", false).await.unwrap();
+            fs.shutdown().await.unwrap();
+            assert_eq!(inner.put_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(inner.delete_calls.load(Ordering::SeqCst), 1);
+            assert!(!inner.objects.lock().unwrap().contains_key("file"));
+        }
+    })
+    .await;
 }
 
 #[tokio::test]

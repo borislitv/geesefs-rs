@@ -2,7 +2,10 @@
 mod support;
 
 use geesefs_rs::filesystem::Filesystem;
-use std::{sync::mpsc, time::Duration};
+use std::{
+    sync::{atomic::Ordering, mpsc},
+    time::Duration,
+};
 use support::MemoryStore;
 
 fn runtime() -> tokio::runtime::Runtime {
@@ -150,7 +153,6 @@ async fn stalled_put_keeps_an_independent_flush_lane_available() {
 #[tokio::test]
 async fn sweep_cannot_retry_a_rejected_unlink_or_ack_unwritten_bytes() {
     use futures_util::FutureExt;
-    use std::sync::atomic::Ordering;
 
     let store = MemoryStore::new();
     store.seed("file", b"old");
@@ -184,7 +186,6 @@ async fn sweep_cannot_retry_a_rejected_unlink_or_ack_unwritten_bytes() {
 #[tokio::test]
 async fn sweep_rechecks_later_delete_after_an_earlier_gate_completes() {
     use futures_util::FutureExt;
-    use std::sync::atomic::Ordering;
 
     let store = MemoryStore::new();
     store.seed("a", b"old");
@@ -215,9 +216,50 @@ async fn sweep_rechecks_later_delete_after_an_earlier_gate_completes() {
 }
 
 #[tokio::test]
+async fn unlink_of_a_local_create_never_deletes_an_unobserved_object() {
+    let store = MemoryStore::new();
+    let fs = store.filesystem(32);
+    let file = fs
+        .create(1, "file", libc::S_IFREG | 0o600, None, 0)
+        .await
+        .unwrap();
+    fs.write(file.ino, 0, b"local").await.unwrap();
+    store.seed("file", b"external");
+    fs.unlink(1, "file", false).await.unwrap();
+    fs.shutdown().await.unwrap();
+    assert_eq!(store.delete_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(store.put_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(store.bytes("file"), b"external");
+}
+
+#[tokio::test]
+async fn clean_unlink_conflict_releases_the_intent_and_refreshes_the_binding() {
+    use geesefs_rs::error::Error;
+    let store = MemoryStore::new();
+    store.seed("file", b"old");
+    let mut config = MemoryStore::config(32);
+    config.stat_cache_ttl = Duration::from_secs(60);
+    let fs = Filesystem::new(config, store.clone()).unwrap();
+    let old = fs.lookup(1, "file").await.unwrap();
+    store.seed("file", b"replacement");
+    assert!(matches!(
+        fs.unlink(1, "file", false).await,
+        Err(Error::Fs(libc::ESTALE))
+    ));
+    let current = fs.lookup(1, "file").await.unwrap();
+    assert_eq!(current.ino, old.ino);
+    assert_eq!(
+        fs.read(current.ino, 0, 100).await.unwrap().as_slice(),
+        b"replacement"
+    );
+    fs.shutdown().await.unwrap();
+    assert_eq!(store.delete_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(store.bytes("file"), b"replacement");
+}
+
+#[tokio::test]
 async fn ambiguous_unlink_never_replays_over_a_replacement() {
     use geesefs_rs::error::Error;
-    use std::sync::atomic::Ordering;
 
     for during_retry in [false, true] {
         let store = MemoryStore::new();
@@ -264,7 +306,6 @@ async fn ambiguous_unlink_never_replays_over_a_replacement() {
 
 #[tokio::test]
 async fn ambiguous_delete_does_not_starve_or_resurrect_dirty_files() {
-    use std::sync::atomic::Ordering;
     let store = MemoryStore::new();
     let fs = store.filesystem(32);
     for key in ["gone", "other"] {

@@ -779,7 +779,7 @@ fn progress_version(node: &Inode, version: u64, remote: CachedRemote) {
     state.settle_metadata();
 }
 
-async fn reconcile_upload(store: &Arc<dyn Store>, node: &Inode) -> Result<()> {
+pub(crate) async fn reconcile_upload(store: &Arc<dyn Store>, node: &Inode) -> Result<()> {
     let (pending, previous, budget) = {
         let state = node.state.lock().unwrap();
         let budget = state.metadata_budget().clone();

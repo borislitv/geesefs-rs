@@ -11,6 +11,10 @@ use std::{
 
 pub(crate) type InodeIndex = papaya::HashMap<u64, Weak<Inode>>;
 
+// Reuse small tables across bursts, but don't pin a large empty hash table
+// for the rest of the mount. The limit governs retention, not entry admission.
+const TOMBSTONE_REUSE_LIMIT: usize = 4096;
+
 pub struct Namespace {
     pub nodes: BTreeMap<u64, Arc<Inode>>,
     pub(crate) inodes: Arc<InodeIndex>,
@@ -18,6 +22,7 @@ pub struct Namespace {
     pub names: BTreeMap<crate::metadata_budget::SharedKey, u64>,
     // Fixed lifetime: insertion order is also expiry order. Never promote on lookup.
     tombstones: lru::LruCache<String, Instant>,
+    release_empty_tombstones: bool,
     pub epoch: u64,
     pub moving: BTreeSet<String>,
     /// Two prefixes per pending live inode, retained across failed move attempts.
@@ -67,6 +72,7 @@ impl Namespace {
             dirty: BTreeMap::new(),
             names: BTreeMap::from([(root_key, 1)]),
             tombstones: lru::LruCache::unbounded(),
+            release_empty_tombstones: false,
             epoch: 0,
             moving: BTreeSet::new(),
             pending_moves: BTreeMap::new(),
@@ -231,7 +237,16 @@ impl Namespace {
     fn mark_hidden(&mut self, key: &str) {
         self.tombstones
             .put(key.to_owned(), Instant::now() + Duration::from_secs(60));
+        self.release_empty_tombstones |= self.tombstones.len() > TOMBSTONE_REUSE_LIMIT;
         self.changed(key);
+    }
+
+    fn release_tombstones(&mut self, bytes: usize) {
+        self.release_operations(bytes);
+        if self.release_empty_tombstones && self.tombstones.is_empty() {
+            self.tombstones = lru::LruCache::unbounded();
+            self.release_empty_tombstones = false;
+        }
     }
 
     pub(crate) fn is_hidden(&self, key: &str) -> bool {
@@ -254,7 +269,7 @@ impl Namespace {
             self.tombstones.pop_lru();
         }
         if released > 0 {
-            self.release_operations(released);
+            self.release_tombstones(released);
         }
         self.tombstones.contains(key)
     }
@@ -276,7 +291,7 @@ impl Namespace {
 
     pub(crate) fn remove_tombstone(&mut self, key: &str) {
         if self.tombstones.pop(key).is_some() {
-            self.release_operations(Self::operation_bytes(key));
+            self.release_tombstones(Self::operation_bytes(key));
         }
     }
 

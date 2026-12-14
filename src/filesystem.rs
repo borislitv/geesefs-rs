@@ -29,6 +29,7 @@ use futures_util::{
 use tokio::sync::Semaphore;
 
 mod disk;
+mod flights;
 mod listing;
 mod lookup;
 mod reader;
@@ -51,7 +52,7 @@ pub struct Filesystem {
     flushers: Arc<Semaphore>,
     upload_admission: write::UploadAdmission,
     metadata_slots: Arc<Semaphore>,
-    cold_lookups: lookup::Flights,
+    cold_requests: flights::Flights,
     directory_pages: moka::sync::Cache<DirectoryPageKey, Arc<DirectoryPage>>,
     subtree_pages: moka::sync::Cache<(u64, String), Arc<SubtreePage>>,
     preloaded_directories:
@@ -707,7 +708,7 @@ impl Filesystem {
             flushers: Arc::new(Semaphore::new(config.max_flushers)),
             upload_admission: write::UploadAdmission::new(&config),
             metadata_slots: Arc::new(Semaphore::new(config.max_requests)),
-            cold_lookups: lookup::Flights::default(),
+            cold_requests: flights::Flights::default(),
             directory_pages: moka::sync::Cache::builder()
                 // Immediate reuse is the next kernel frame. TinyLFU can reject
                 // this page behind frequently accessed, already consumed ones.

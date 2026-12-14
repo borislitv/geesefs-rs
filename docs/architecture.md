@@ -171,6 +171,11 @@ and any moved/deleted cached subtree, preserving fresh pages elsewhere. Epochs
 are read and changed under the namespace lock, independently of refreshed inode
 metadata. In-flight listings validate both epoch and name-to-inode binding before
 publication; move/delete leases invalidate on entry and on every completion path.
+On a cacheable miss, independent cursors for the same inode, epoch, page start
+and limit can share one listing. A subscriber waits once outside the locks, then
+checks the ordinary page cache and pins its own remaining inodes. An expired,
+cancelled or failed listing cannot grant coverage to a waiter. A different page
+or a new epoch can proceed immediately.
 
 `src/filesystem/listing.rs` compares the raw S3 high-water key with the last
 selected FUSE name before stopping. For example, `pkg.rpm` sorts before `pkg/`

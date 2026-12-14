@@ -1,5 +1,6 @@
 mod support;
 
+use futures_util::FutureExt;
 use geesefs_rs::filesystem::Filesystem;
 use std::sync::atomic::Ordering;
 use support::MemoryStore;
@@ -270,6 +271,85 @@ async fn resuming_after_a_directory_keeps_lexically_adjacent_objects() {
         names.push(entry.name.as_str().to_owned());
     }
     assert_eq!(names, ["alpha", "alpha.", "alpha0", "z"]);
+}
+
+#[tokio::test]
+async fn overlapping_cursors_share_a_cold_page_but_keep_their_own_remainders() {
+    for (page_size, expected_lists) in [(8, 1), (2, 2)] {
+        let store = MemoryStore::new();
+        store.page_size.store(page_size, Ordering::Relaxed);
+        for key in ["a", "b", "c"] {
+            store.seed(key, key.as_bytes());
+        }
+        let fs = store.filesystem(16);
+        let (seen, release) = store.pause_list();
+        let mut first = Box::pin(fs.directory_chunk(1, "", 2));
+        assert!(first.as_mut().now_or_never().is_none());
+        seen.await.unwrap();
+        let mut second = Box::pin(fs.directory_remainder(1, "", "a", 2));
+        assert!(second.as_mut().now_or_never().is_none());
+        assert_eq!(store.list_calls.load(Ordering::Relaxed), 1);
+        release.send(()).unwrap();
+        let whole = first.await.unwrap();
+        let tail = second.await.unwrap();
+        assert_eq!(whole.len(), 2);
+        assert_eq!(whole[0].name, "a");
+        assert_eq!(whole[1].name, "b");
+        assert_eq!(tail.entries.len(), 1);
+        assert_eq!(tail.entries[0].ino, whole[1].ino);
+        assert_eq!(store.list_calls.load(Ordering::Relaxed), expected_lists);
+        assert_eq!(fs.directory_chunk(1, "b", 2).await.unwrap()[0].name, "c");
+    }
+}
+
+#[tokio::test]
+async fn cancelled_cold_page_wakes_waiters_without_publishing_its_result() {
+    let store = MemoryStore::new();
+    let fs = store.filesystem(16);
+    let (seen, _release) = store.pause_list();
+    let mut first = Box::pin(fs.directory_chunk(1, "", 2));
+    assert!(first.as_mut().now_or_never().is_none());
+    seen.await.unwrap();
+    let mut next = Box::pin(fs.directory_chunk(1, "", 2));
+    assert!(next.as_mut().now_or_never().is_none());
+    store.seed("new", b"created after the cancelled LIST");
+    drop(first);
+    let page = tokio::time::timeout(std::time::Duration::from_secs(2), next)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(page[0].name, "new");
+    assert_eq!(store.list_calls.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn a_new_directory_epoch_does_not_wait_for_an_old_page() {
+    let store = MemoryStore::new();
+    let fs = store.filesystem(16);
+    let (seen, release) = store.pause_list();
+    let mut first = Box::pin(fs.directory_chunk(1, "", 2));
+    assert!(first.as_mut().now_or_never().is_none());
+    seen.await.unwrap();
+    let mut waiting = Box::pin(fs.directory_chunk(1, "", 2));
+    assert!(waiting.as_mut().now_or_never().is_none());
+    let created = fs
+        .create(1, "new", libc::S_IFREG | 0o644, None, 0)
+        .await
+        .unwrap();
+    let new = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        fs.directory_chunk(1, "", 2),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(new[0].ino, created.ino);
+    release.send(()).unwrap();
+    assert!(matches!(
+        first.await,
+        Err(geesefs_rs::error::Error::Fs(libc::EAGAIN))
+    ));
+    assert_eq!(waiting.await.unwrap()[0].ino, created.ino);
 }
 
 #[tokio::test]

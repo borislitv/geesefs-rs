@@ -103,8 +103,9 @@ timeout 180s cargo test --offline --locked --test metadata_coverage --test looku
 These are deterministic store-boundary controls, not wire retry counts or proof
 that every natural metadata request is avoidable. `io_review` covers cold lookup
 sharing, cancellation, stale absence, delimiter order, RO admission, contradictory
-ETags, delayed recovery, independent reads and flush progress. Duplicate concurrent
-directory LISTs remain a separate question from per-name cold lookup sharing.
+ETags, delayed recovery, independent reads and flush progress. `directory_pages`
+covers concurrent cold cursors, truncated flat responses, cancellation and epoch
+changes. `read_stream_history` checks reopen after draining pending L2 population.
 The SDK controls exercise opaque continuations, legal dot-prefixed names and
 resuming a permitted parent LIST when an exact child probe is denied. Writer
 controls cover a revoked DELETE, a pinned generation under pressure, multipart

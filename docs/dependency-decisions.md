@@ -41,6 +41,11 @@ work. An exact-key cache does not model a partial read interval, a namespace
 generation or an enqueue fence. Use standard ordered ranges for non-overlapping
 extents and active chunks, without an additional cache engine or retention tier.
 
+For concurrent directory misses reuse the charged namespace registry and Tokio
+[watch](https://docs.rs/tokio/1.54.1/tokio/sync/watch/index.html) (MIT). Moka's
+sync initializer cannot await LIST or asynchronously resolve metadata. Waiters
+need a wake-up and a fresh cache check, not a second cache of completed pages.
+
 Share immutable dirty extent trees through the standard library's
 [`Arc::get_mut`](https://doc.rust-lang.org/std/sync/struct.Arc.html#method.get_mut)
 and `BTreeMap`. `Arc::make_mut` cannot fail admission before duplicating a

@@ -151,27 +151,42 @@ impl Filesystem {
         // Reclaim expired cache owners before admitting any listing metadata,
         // including on a miss for a different directory/page key.
         self.directory_pages.run_pending_tasks();
-        let fetched = std::time::Instant::now();
-        let mut snapshot = {
-            let ns = self.lock_namespace();
-            let snapshot = self.directory_snapshot(&ns, ino, true, fetched)?;
-            if let Some(page) =
-                self.cached_directory_page(&ns, &snapshot, after, limit, resume_after)
-            {
-                let mut remainder = page.remainder(resume_after)?;
-                remainder.inodes = page
-                    .remaining(resume_after)
-                    .iter()
-                    .map(|entry| ns.get(entry.ino))
-                    .collect::<Result<_>>()?;
-                return Ok(remainder);
-            }
-            snapshot
+        let cacheable = !self.config.stat_cache_ttl.is_zero() && limit > 0;
+        let mut waited = false;
+        let (mut snapshot, owner) = loop {
+            let mut wait = {
+                let ns = self.lock_namespace();
+                let snapshot = self.directory_snapshot(&ns, ino, true, Instant::now())?;
+                if let Some(page) =
+                    self.cached_directory_page(&ns, &snapshot, after, limit, resume_after)
+                {
+                    let mut remainder = page.remainder(resume_after)?;
+                    remainder.inodes = page
+                        .remaining(resume_after)
+                        .iter()
+                        .map(|entry| ns.get(entry.ino))
+                        .collect::<Result<_>>()?;
+                    return Ok(remainder);
+                }
+                if !cacheable || waited {
+                    break (snapshot, None);
+                }
+                let key = flights::Key::Page(ino, snapshot.epoch, after.into(), limit);
+                match self.cold_requests.enter(key, &self.metadata) {
+                    Ok(owner) => break (snapshot, owner),
+                    Err(waiter) => waiter,
+                }
+            };
+            // Only reuse a published page, rechecking this cursor's remainder.
+            // Wait once: a failed, cancelled or expired LIST must not serialize
+            // a succession of retries behind the original request.
+            let _ = wait.changed().await;
+            waited = true;
         };
         let mut selected = self
             .local_directory_entries(&snapshot.prefix, after, limit)
             .await?;
-        let slurped = if !self.config.stat_cache_ttl.is_zero() && limit > 0 {
+        let slurped = if cacheable {
             self.subtree_directory_entries(&snapshot.prefix, after, limit, &mut selected)
                 .await?
         } else {
@@ -180,8 +195,14 @@ impl Filesystem {
         if let Some(fetched) = slurped {
             snapshot.fetched = fetched;
         } else {
-            self.remote_directory_entries(&snapshot.prefix, after, limit, fetched, &mut selected)
-                .await?;
+            self.remote_directory_entries(
+                &snapshot.prefix,
+                after,
+                limit,
+                snapshot.fetched,
+                &mut selected,
+            )
+            .await?;
         }
         // Standard LIST cannot supply a safe concrete fuser type. Resolve only
         // this bounded page; extended authoritative metadata avoids these HEADs.
@@ -189,6 +210,7 @@ impl Filesystem {
         let (page, inodes) = self
             .publish_directory_page(snapshot, after, limit, selected)
             .await?;
+        drop(owner);
         let mut remainder = page.remainder(resume_after)?;
         remainder.inodes = inodes;
         Ok(remainder)

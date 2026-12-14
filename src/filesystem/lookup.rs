@@ -1,66 +1,5 @@
 use super::*;
-use tokio::sync::watch;
-
-type FlightKey = (u64, u64, Arc<str>);
-type FlightSender = watch::Sender<Option<ColdResult>>;
-
-#[derive(Clone, Copy)]
-enum ColdResult {
-    Missing,
-    Found(u64, Instant),
-}
-
-/// Entries exist only for the lifetime of a cold request. No retained results.
-#[derive(Default)]
-pub(super) struct Flights(Mutex<BTreeMap<FlightKey, FlightSender>>);
-
-struct Owner<'a> {
-    flights: &'a Flights,
-    key: FlightKey,
-    outcome: Option<ColdResult>,
-    _charge: crate::metadata_budget::MetadataCharge,
-}
-
-impl Flights {
-    fn enter(
-        &self,
-        parent: u64,
-        epoch: u64,
-        name: &str,
-        metadata: &crate::metadata_budget::MetadataBudget,
-    ) -> std::result::Result<Option<Owner<'_>>, watch::Receiver<Option<ColdResult>>> {
-        let key = (parent, epoch, Arc::from(name));
-        let mut flights = self.0.lock().unwrap();
-        if let Some(active) = flights.get(&key) {
-            return Err(active.subscribe());
-        }
-        let Ok(charge) = metadata.charge_with(|| {
-            name.len() + size_of::<(FlightKey, FlightSender)>() + crate::metadata_budget::LINKS
-        }) else {
-            // Sharing is optional. Do not retain an unfunded entry or lose a
-            // definitive ENOENT when only the registry would exceed the limit.
-            return Ok(None);
-        };
-        flights.insert(key.clone(), watch::channel(None).0);
-        Ok(Some(Owner {
-            flights: self,
-            key,
-            outcome: None,
-            _charge: charge,
-        }))
-    }
-}
-
-impl Drop for Owner<'_> {
-    fn drop(&mut self) {
-        let sender = self.flights.0.lock().unwrap().remove(&self.key);
-        if let Some(sender) = sender
-            && self.outcome.is_some()
-        {
-            let _ = sender.send(self.outcome);
-        }
-    }
-}
+use flights::{ColdResult, Owner};
 
 struct LookupObservation<'a> {
     parent: u64,
@@ -241,10 +180,8 @@ impl Filesystem {
                 if !coalesce || observation.binding.is_some() {
                     break (observation, None);
                 }
-                match self
-                    .cold_lookups
-                    .enter(parent, ns.epoch, name, &self.metadata)
-                {
+                let request = flights::Key::Lookup(parent, ns.epoch, name.into());
+                match self.cold_requests.enter(request, &self.metadata) {
                     Ok(owner) => break (observation, owner),
                     Err(waiter) => (ns.epoch, waiter),
                 }

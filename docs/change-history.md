@@ -29,6 +29,8 @@ Under flat-directory pressure, a single notification worker could fall behind
 kernel lookups. Bound parallel invalidations and shorten pressure frames; use
 Moka LRU for directory pages so already consumed hot pages do not force the next
 kernel frame to repeat LIST. Keep real FORGET ownership and original TTLs.
+Overlapping cursors used to duplicate even the first cold LIST. Share the
+in-flight page key and revalidate each remainder on wake-up.
 
 ## v0.1.23: keep validated L2 reads available during slow population
 

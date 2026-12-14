@@ -81,6 +81,8 @@ Existing inventory recovers on attachment. Mere lookup, metrics scraping and
 writer flushes do not start or populate an unused fresh tier.
 
 During recovery fetch required spans only and skip optional population waits.
+This bounds speculative traffic but repeated small reads before Ready can issue
+more GETs than a populated window. Measure startup separately from Ready misses.
 Classify the immutable path outside locks; verify the key and generation after
 waits. Poll each admitted Foyer load once inline: an immediate miss can extend
 the current gap without a task switch. Transfer pending work and its permits to

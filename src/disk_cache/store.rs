@@ -577,6 +577,7 @@ struct Inner {
     read_jobs: Arc<Semaphore>,
     queued_reads: AtomicU64,
     activity: Arc<RwLock<()>>,
+    pending_spills: Mutex<Vec<PendingSpill>>,
     stop_spill_observers: CancellationToken,
     close: Mutex<Option<Close>>,
     status: DiskCacheStatus,
@@ -612,6 +613,14 @@ pub struct DiskCache(Arc<Handle>);
 struct Job {
     _permit: OwnedSemaphorePermit,
     _activity: OwnedRwLockReadGuard<()>,
+}
+
+/// Every queued record already owns a copy, a spill permit and a drain guard.
+struct PendingSpill {
+    key: DiskKey,
+    copy: Block,
+    started: Instant,
+    job: Job,
 }
 
 /// Key-free admission: waiting never allocates a record identity or copy.
@@ -743,7 +752,32 @@ impl Inner {
         self.errors.fetch_add(1, Ordering::Relaxed);
         self.status.set(State::Bypass);
     }
-    async fn observe_spill(&self, key: &DiskKey, started: Instant) {
+    async fn submit_batch(&self) {
+        // Seal the batch before enqueue. A later arrival starts another task;
+        // it must never be covered by an already-started engine fence.
+        let pending = std::mem::take(&mut *self.pending_spills.lock().unwrap());
+        let mut batch = Vec::with_capacity(pending.len());
+        for PendingSpill {
+            key,
+            copy,
+            started,
+            job,
+        } in pending
+        {
+            let entry = self.source.insert(key.clone(), DiskValue::Source(copy));
+            self.engine_offered_demotions
+                .fetch_add(1, Ordering::Relaxed);
+            self.backend.enqueue(entry.piece(), true);
+            batch.push((key, started, job));
+        }
+        // On close, the exclusive native drain takes over from observers.
+        let _ = self
+            .stop_spill_observers
+            .run_until_cancelled(self.observe_spills(&batch))
+            .await;
+    }
+
+    async fn observe_spills(&self, batch: &[(DiskKey, Instant, Job)]) {
         // Foyer waits for the engine's flushers and reclaimer, not just this key.
         let wait = self.backend.wait();
         tokio::pin!(wait);
@@ -751,18 +785,22 @@ impl Inner {
             .await
             .is_err()
         {
-            self.drop_spill(SpillDrop::Timeout);
-            self.errors.fetch_add(1, Ordering::Relaxed);
-            self.spill_errors.fetch_add(1, Ordering::Relaxed);
-            self.spill_operations.record(started);
+            for (_, started, _) in batch {
+                self.drop_spill(SpillDrop::Timeout);
+                self.errors.fetch_add(1, Ordering::Relaxed);
+                self.spill_errors.fetch_add(1, Ordering::Relaxed);
+                self.spill_operations.record(*started);
+            }
             // Keep the job permit and the original fence. Releasing the permit
             // on timeout would queue new native waiters behind a stalled flusher.
             wait.await;
         } else {
-            if !self.backend.may_contains(key) {
-                self.drop_spill(SpillDrop::UnindexedAfterDrain);
+            for (key, started, _) in batch {
+                if !self.backend.may_contains(key) {
+                    self.drop_spill(SpillDrop::UnindexedAfterDrain);
+                }
+                self.spill_operations.record(*started);
             }
-            self.spill_operations.record(started);
         }
     }
     fn begin_close(this: &Arc<Self>) -> Close {
@@ -934,6 +972,7 @@ impl DiskCache {
             read_jobs: Arc::new(Semaphore::new(JOBS)),
             queued_reads: AtomicU64::new(0),
             activity: Arc::new(RwLock::new(())),
+            pending_spills: Mutex::new(Vec::new()),
             stop_spill_observers: CancellationToken::new(),
             close: Mutex::new(None),
             status,
@@ -1062,20 +1101,17 @@ impl DiskCache {
                 .copy(victim.as_slice())
                 .map_err(|_| SpillDrop::Copy)?;
             i.admitted_demotions.fetch_add(1, Ordering::Relaxed);
-            let inner = i.clone();
-            i.runtime.spawn(async move {
-                let _job = job;
-                let entry = inner.source.insert(key.clone(), DiskValue::Source(copy));
-                inner
-                    .engine_offered_demotions
-                    .fetch_add(1, Ordering::Relaxed);
-                inner.backend.enqueue(entry.piece(), true);
-                drop(entry);
-                let _ = inner
-                    .stop_spill_observers
-                    .run_until_cancelled(inner.observe_spill(&key, started))
-                    .await;
+            let mut pending = i.pending_spills.lock().unwrap();
+            pending.push(PendingSpill {
+                key,
+                copy,
+                started,
+                job,
             });
+            if pending.len() == 1 {
+                let inner = i.clone();
+                i.runtime.spawn(async move { inner.submit_batch().await });
+            }
             Ok(Demotion::Admitted)
         })();
         // victim is never captured by the spawned future.
@@ -1213,7 +1249,10 @@ impl DiskCache {
             return Err(ReadFallback::OutputCoverage);
         }
         let inner = i.clone();
-        let task = i.runtime.spawn(async move {
+        // Foyer can finish a native index miss or Keeper hit on the first
+        // poll. Keep that path inline. Before any yield, transfer a pending
+        // operation (including all of its credit) to an independent owner.
+        let mut load = Box::pin(async move {
             let _job = job;
             let _credit = credit;
             let loaded = inner.backend.load(&key).await;
@@ -1271,15 +1310,19 @@ impl DiskCache {
             drop(key);
             result
         });
-        let result = match tokio::time::timeout_at(deadline, task).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => {
-                i.read_fallback(ReadFallback::Join);
-                Err(ReadFallback::Join)
-            }
-            Err(_) => {
-                i.read_fallback(ReadFallback::Timeout);
-                Err(ReadFallback::Timeout)
+        let result = if let Some(result) = load.as_mut().now_or_never() {
+            result
+        } else {
+            match tokio::time::timeout_at(deadline, i.runtime.spawn(load)).await {
+                Ok(Ok(result)) => result,
+                Ok(Err(_)) => {
+                    i.read_fallback(ReadFallback::Join);
+                    Err(ReadFallback::Join)
+                }
+                Err(_) => {
+                    i.read_fallback(ReadFallback::Timeout);
+                    Err(ReadFallback::Timeout)
+                }
             }
         };
         if result.is_ok() {
@@ -1294,11 +1337,16 @@ impl DiskCache {
         self.inner().read_fallback(reason);
     }
 
+    pub(crate) fn may_have(&self, key: &DiskKey) -> bool {
+        let i = self.inner();
+        i.status.state() == State::Ready && i.backend.may_contains(key)
+    }
+
     /// Advisory only: caller already validated the current remote generation.
     /// Native presence may include Keeper work; the hint never inserts data.
     pub fn touch_validated(&self, key: &DiskKey) -> bool {
         let i = self.inner();
-        if i.status.state() == State::Ready && i.backend.may_contains(key) {
+        if self.may_have(key) {
             i.recent.touch(DefaultHasher::default().hash_one(key));
             true
         } else {

@@ -232,6 +232,40 @@ async fn timed_out_funded_read_keeps_bookkeeping_and_output_until_io_finishes() 
 }
 
 #[tokio::test]
+async fn already_admitted_records_share_one_engine_fence_and_retain_separate_results() {
+    use std::sync::atomic::Ordering;
+    let dir = support::directory();
+    let resources = Budget::new(32 * MIB).unwrap();
+    let gate = support::EngineGate::new();
+    let cache = support::gated(dir.path(), &resources, gate.clone()).await;
+    let before = gate.waits.load(Ordering::SeqCst);
+    // No yield on this current-thread runtime: all records arrive before enqueue.
+    for (offset, data) in [(0, b"one"), (3, b"two"), (6, b"end")] {
+        assert_eq!(
+            cache.try_demote(key(offset, 3), block(data)),
+            Demotion::Admitted
+        );
+    }
+    cache.drain(DEADLINE).await.unwrap();
+    let waits = gate.waits.load(Ordering::SeqCst) - before;
+    assert_eq!(cache.stats().spill_operations.count, 3);
+    assert_eq!(cache.stats().active_spill_jobs, 0);
+    for (offset, data) in [(0, b"one"), (3, b"two"), (6, b"end")] {
+        let output = Budget::new(3).unwrap();
+        assert_eq!(
+            cache
+                .read_block(&key(offset, 3), &output)
+                .await
+                .unwrap()
+                .as_slice(),
+            data
+        );
+    }
+    cache.close(DEADLINE).await.unwrap();
+    assert_eq!(waits, 2, "one shared fence plus the explicit drain");
+}
+
+#[tokio::test]
 async fn adapter_observations_follow_queued_spill_and_completed_reads() {
     use std::{os::unix::fs::MetadataExt, time::Instant};
     let dir = support::directory();

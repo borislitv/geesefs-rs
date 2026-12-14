@@ -5,7 +5,9 @@ use crate::{
     inode::Inode,
     write::{Snapshot, materialize},
 };
+use futures_util::FutureExt;
 use std::{
+    collections::BTreeMap,
     ops::Range,
     sync::{Arc, Mutex},
 };
@@ -91,6 +93,7 @@ pub(crate) struct Window {
     pub charge: Reservation,
     pub single_buffer: bool,
     pub cache_key: Option<(u64, u64)>,
+    pub selected_path: bool,
     pub fill: FillGuard,
 }
 
@@ -103,9 +106,11 @@ pub(crate) fn generation(version: u64, remote: Option<&CachedRemote>) -> u64 {
     hash.finish()
 }
 
+type Chunks = Arc<Mutex<BTreeMap<u64, Block>>>;
+
 pub(crate) struct Fill {
     end: u64,
-    chunks: Arc<Mutex<Vec<(u64, Block)>>>,
+    chunks: Chunks,
     progress: tokio::sync::watch::Sender<FillProgress>,
 }
 
@@ -117,21 +122,21 @@ pub(crate) enum FillProgress {
 }
 
 pub(crate) enum FillAdmission {
-    Leader(FillGuard),
+    Leader(FillGuard, Range<u64>),
     Wait(FillWait),
 }
 
 pub(crate) struct FillGuard {
     node: Arc<Inode>,
     key: (u64, u64),
-    chunks: Arc<Mutex<Vec<(u64, Block)>>>,
+    chunks: Chunks,
     progress: tokio::sync::watch::Sender<FillProgress>,
 }
 
 /// Only subscribed active consumers can retain a completed producer's chunks.
 /// No entry survives in the inode registry after its producer finishes.
 pub(crate) struct FillWait {
-    chunks: Arc<Mutex<Vec<(u64, Block)>>>,
+    chunks: Chunks,
     pub progress: tokio::sync::watch::Receiver<FillProgress>,
 }
 
@@ -143,34 +148,75 @@ impl FillWait {
         reply: &mut Reservation,
     ) -> Option<Block> {
         let chunks = self.chunks.lock().unwrap();
-        let find = |at| {
-            chunks
-                .iter()
-                .find(|(start, block)| *start <= at && at - *start < block.as_slice().len() as u64)
-        };
-        // Verify complete coverage before allocating or exposing any bytes.
-        let end = offset + length as u64;
-        let mut at = offset;
-        while at < end {
-            let (start, block) = find(at)?;
-            at = end.min(*start + block.as_slice().len() as u64);
+        let (&start, block) = chunks.range(..=offset).next_back()?;
+        let relative = (offset - start) as usize;
+        if relative >= block.as_slice().len() {
+            return None;
         }
-        let (start, block) = find(offset)?;
-        let relative = (offset - *start) as usize;
         if block.as_slice().len() - relative >= length {
             return Some(block.slice(relative..relative + length));
         }
+        // Disk hits may arrive ahead of intervening GETs. Pin only the
+        // contiguous slices needed by this reply, then copy without the lock.
+        let end = offset + length as u64;
+        let mut at = offset;
+        let mut parts = Vec::new();
+        for (&begin, block) in chunks.range(start..end) {
+            if begin > at {
+                return None;
+            }
+            let next = end.min(begin + block.as_slice().len() as u64);
+            parts.push(block.slice((at - begin) as usize..(next - begin) as usize));
+            at = next;
+        }
+        if at != end {
+            return None;
+        }
+        drop(chunks);
         let mut output = reply.split(length).zeroed();
         let mut copied = 0;
-        while copied < length {
-            let (start, block) = find(offset + copied as u64)?;
-            let relative = (offset + copied as u64 - *start) as usize;
-            let amount = (length - copied).min(block.as_slice().len() - relative);
-            output.as_mut_slice()[copied..copied + amount]
-                .copy_from_slice(&block.as_slice()[relative..relative + amount]);
+        for part in parts {
+            let amount = part.as_slice().len();
+            output.as_mut_slice()[copied..copied + amount].copy_from_slice(part.as_slice());
             copied += amount;
         }
         Some(output)
+    }
+}
+
+/// Candidate coverage is a hint. Only the required interval can make a caller wait.
+pub(crate) struct ReadPlan {
+    required: Range<u64>,
+    candidate: Range<u64>,
+}
+
+impl ReadPlan {
+    pub(crate) fn new(
+        required: Range<u64>,
+        size: u64,
+        ahead: usize,
+        limit: usize,
+        chunk: usize,
+    ) -> Self {
+        let mut start = required.start / READ_BLOCK_BYTES as u64 * READ_BLOCK_BYTES as u64;
+        if required.end - start > limit as u64 {
+            start = required.start;
+        }
+        let mut length = ahead.min(limit).min((size - start) as usize);
+        // Avoid an extra partial GET at a budget-limited refill; keep EOF exact.
+        if length < ahead && start + (length as u64) < size && length >= chunk {
+            length = length / chunk * chunk;
+        }
+        let end = start + length as u64;
+        let candidate = if end > required.end {
+            start..end
+        } else {
+            required.clone()
+        };
+        Self {
+            required,
+            candidate,
+        }
     }
 }
 
@@ -180,35 +226,56 @@ impl FillWait {
 pub(crate) fn start_fill(
     node: &Arc<Inode>,
     generation: u64,
-    start: u64,
-    end: u64,
+    plan: &ReadPlan,
+    pattern: &Mutex<Pattern>,
 ) -> FillAdmission {
     let mut fills = node.read_fills.lock().unwrap();
-    for (&(_, at), fill) in fills.range((generation, 0)..=(generation, u64::MAX)) {
-        if at < end && start < fill.end {
+    let required = &plan.required;
+    let mut range = plan.candidate.clone();
+    if range.end > required.end && pattern.lock().unwrap().covers(generation, range.start) {
+        range = required.clone();
+    }
+    // Active ranges do not overlap. Only the predecessor and the nearest
+    // successor can constrain the new range on either side of required.
+    let pivot = (generation, required.start);
+    let previous = fills.range((generation, 0)..pivot).next_back();
+    let next = fills.range(pivot..(generation, range.end)).next();
+    for (&(_, at), fill) in previous.into_iter().chain(next) {
+        if at < required.end && required.start < fill.end {
             return FillAdmission::Wait(FillWait {
                 chunks: fill.chunks.clone(),
                 progress: fill.progress.subscribe(),
             });
         }
+        if at >= required.end {
+            range.end = at;
+        } else if range.start < fill.end {
+            range.start = required.start;
+        }
     }
-    let key = (generation, start);
+    if range.end == required.end {
+        range.start = required.start;
+    }
+    let key = (generation, range.start);
     let (progress, _) = tokio::sync::watch::channel(FillProgress::Admitting);
-    let chunks = Arc::new(Mutex::new(Vec::new()));
+    let chunks = Chunks::default();
     fills.insert(
         key,
         Fill {
-            end,
+            end: range.end,
             chunks: chunks.clone(),
             progress: progress.clone(),
         },
     );
-    FillAdmission::Leader(FillGuard {
-        node: node.clone(),
-        key,
-        chunks,
-        progress,
-    })
+    FillAdmission::Leader(
+        FillGuard {
+            node: node.clone(),
+            key,
+            chunks,
+            progress,
+        },
+        range,
+    )
 }
 
 impl FillGuard {
@@ -219,11 +286,16 @@ impl FillGuard {
         self.progress.send_replace(FillProgress::Reading);
     }
     pub(crate) fn publish(&self, at: u64, block: Block) {
-        self.chunks.lock().unwrap().push((at, block));
+        self.chunks.lock().unwrap().insert(at, block);
         self.progress.send_replace(FillProgress::Reading);
     }
-    pub(crate) fn published_chunk(&self, index: usize) -> Option<(u64, Block)> {
-        self.chunks.lock().unwrap().get(index).cloned()
+    pub(crate) fn published_chunk(&self, from: u64) -> Option<(u64, Block)> {
+        self.chunks
+            .lock()
+            .unwrap()
+            .range(from..)
+            .next()
+            .map(|(&at, block)| (at, block.clone()))
     }
 }
 
@@ -378,8 +450,8 @@ pub(crate) async fn load_disk_range(
                 )
                 .ok();
                 if let Some(full) = full
-                    && (range.disk.cache.touch_validated(&full)
-                        || (full_start == next && full_len == (segment_end - next) as usize))
+                    && ((full_start == next && full_end == segment_end)
+                        || range.disk.cache.may_have(&full))
                 {
                     return Some(full);
                 }
@@ -403,7 +475,19 @@ pub(crate) async fn load_disk_range(
             let relative = key.as_ref().map_or(0, |key| (next - key.offset()) as usize);
             let block = if let (Some(slot), Some(key)) = (slot, key) {
                 let coverage = key.covered_len();
-                let result = slot.read_owned(key, block_admission.split(coverage)).await;
+                let load = slot.read_owned(key, block_admission.split(coverage));
+                tokio::pin!(load);
+                let result = if let Some(done) = load.as_mut().now_or_never() {
+                    done
+                } else {
+                    // Keep adjacent inline misses in one GET. Once a later
+                    // block actually waits, let the known gap run concurrently.
+                    // Never queue behind a full channel with a live disk slot.
+                    if missing < next && gaps.try_send(missing..next).is_ok() {
+                        missing = next;
+                    }
+                    load.await
+                };
                 if let Err(reason) = result.as_ref() {
                     debug_disk_fallback(&range.disk.cache, *reason);
                     if matches!(reason, crate::disk_cache::ReadFallback::Timeout) {
@@ -498,21 +582,13 @@ impl Pattern {
     /// A bounded interval hint, not evidence that bytes are cached. Required
     /// bytes always consult Foyer/source. Avoid sliding a new speculative window
     /// forward on every small read after a producer has already planned its tail.
-    pub(crate) fn persistent_window(
-        &mut self,
-        generation: u64,
-        start: u64,
-        required: usize,
-        planned: usize,
-    ) -> usize {
-        if self
-            .planned
+    fn covers(&self, generation: u64, start: u64) -> bool {
+        self.planned
             .is_some_and(|(old, begin, end)| old == generation && begin <= start && start < end)
-        {
-            return required;
-        }
-        self.planned = Some((generation, start, start.saturating_add(planned as u64)));
-        planned
+    }
+
+    pub(crate) fn record_window(&mut self, generation: u64, range: Range<u64>) {
+        self.planned = Some((generation, range.start, range.end));
     }
     pub(crate) fn window(&self, config: &crate::config::Config) -> usize {
         let average = (u128::from(self.sequential)

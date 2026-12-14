@@ -7,7 +7,7 @@ use foyer::{
 use futures_util::future::BoxFuture;
 use std::sync::{
     Arc, Mutex, Weak,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 type Native = dyn Engine<DiskKey, DiskValue, HybridCacheProperties>;
@@ -16,6 +16,7 @@ type Native = dyn Engine<DiskKey, DiskValue, HybridCacheProperties>;
 pub struct TestGate {
     pub hold_reads: AtomicBool,
     pub fail_read: AtomicBool,
+    pub waits: AtomicUsize,
     pub entered: tokio::sync::Semaphore,
     pub release: tokio::sync::Semaphore,
     flush: foyer_storage::test_utils::Switch,
@@ -28,6 +29,7 @@ impl TestGate {
         Arc::new(Self {
             hold_reads: AtomicBool::new(false),
             fail_read: AtomicBool::new(false),
+            waits: AtomicUsize::new(0),
             entered: tokio::sync::Semaphore::new(0),
             release: tokio::sync::Semaphore::new(0),
             flush: foyer_storage::test_utils::Switch::default(),
@@ -146,6 +148,7 @@ impl Engine<DiskKey, DiskValue, HybridCacheProperties> for GateEngine {
         self.inner.destroy()
     }
     fn wait(&self) -> BoxFuture<'static, ()> {
+        self.gate.waits.fetch_add(1, Ordering::SeqCst);
         self.inner.wait()
     }
     fn close(&self) -> BoxFuture<'static, foyer::Result<()>> {

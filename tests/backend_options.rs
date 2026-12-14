@@ -1652,11 +1652,15 @@ async fn sdk_and_extension_verify_the_same_private_ca() {
         .env("SSL_CERT_FILE", roots)
         .env(CHILD, port.to_string())
         .kill_on_drop(true);
-    let status = tokio::time::timeout(Duration::from_secs(12), child.status())
+    let output = tokio::time::timeout(Duration::from_secs(12), child.output())
         .await
         .unwrap()
         .unwrap();
-    assert!(status.success());
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     task.join().unwrap();
 }
 

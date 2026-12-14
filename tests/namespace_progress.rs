@@ -182,6 +182,87 @@ async fn sweep_cannot_retry_a_rejected_unlink_or_ack_unwritten_bytes() {
 }
 
 #[tokio::test]
+async fn sweep_rechecks_later_delete_after_an_earlier_gate_completes() {
+    use futures_util::FutureExt;
+    use std::sync::atomic::Ordering;
+
+    let store = MemoryStore::new();
+    store.seed("a", b"old");
+    store.seed("b", b"old");
+    let fs = store.filesystem(32);
+    let b = fs.lookup(1, "b").await.unwrap();
+    let (a_applied, release_a) = store.pause_delete(true);
+    let mut first = Box::pin(fs.unlink(1, "a", false));
+    assert!(first.as_mut().now_or_never().is_none());
+    a_applied.await.unwrap();
+    let (b_started, release_b) = store.pause_delete(false);
+    let mut second = Box::pin(fs.unlink(1, "b", false));
+    assert!(second.as_mut().now_or_never().is_none());
+    b_started.await.unwrap();
+    let mut sweep = Box::pin(fs.flush_all());
+    assert!(sweep.as_mut().now_or_never().is_none());
+    store.fail_delete.store(true, Ordering::SeqCst);
+    release_b.send(()).unwrap();
+    assert!(second.await.is_err());
+    store.fail_delete.store(false, Ordering::SeqCst);
+    fs.write(b.ino, 0, b"new").await.unwrap();
+    fs.fsync(b.ino).await.unwrap();
+    release_a.send(()).unwrap();
+    first.await.unwrap();
+    assert!(sweep.await.is_err());
+    assert_eq!(store.delete_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(store.bytes("b"), b"new");
+}
+
+#[tokio::test]
+async fn ambiguous_unlink_never_replays_over_a_replacement() {
+    use geesefs_rs::error::Error;
+    use std::sync::atomic::Ordering;
+
+    for during_retry in [false, true] {
+        let store = MemoryStore::new();
+        store.seed("file", b"old");
+        let fs = store.filesystem(32);
+        let file = fs.lookup(1, "file").await.unwrap();
+        fs.write(file.ino, 0, b"dirty").await.unwrap();
+        store.retain_deleted.store(during_retry, Ordering::SeqCst);
+        store
+            .delete_applied_error_once
+            .store(true, Ordering::SeqCst);
+        assert!(fs.unlink(1, "file", false).await.is_err());
+        store.retain_deleted.store(false, Ordering::SeqCst);
+        let outcome = if during_retry {
+            let (started, release) = store.pause_delete(false);
+            let sweep = tokio::spawn({
+                let fs = fs.clone();
+                async move { fs.flush_all().await }
+            });
+            tokio::time::timeout(Duration::from_secs(5), started)
+                .await
+                .unwrap()
+                .unwrap();
+            store.seed("file", b"new");
+            release.send(()).unwrap();
+            sweep.await.unwrap()
+        } else {
+            store.seed("file", b"new");
+            fs.flush_all().await
+        };
+        assert!(matches!(outcome, Err(Error::Fs(libc::ESTALE))));
+        assert!(fs.unlink(1, "file", false).await.is_err());
+        assert!(fs.shutdown().await.is_err());
+        assert_eq!(store.bytes("file"), b"new");
+        assert_eq!(store.put_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            store.delete_calls.load(Ordering::SeqCst),
+            1 + usize::from(during_retry)
+        );
+        let state = file.state.lock().unwrap();
+        assert!(state.version > state.durable && !state.extents.is_empty());
+    }
+}
+
+#[tokio::test]
 async fn ambiguous_delete_does_not_starve_or_resurrect_dirty_files() {
     use std::sync::atomic::Ordering;
     let store = MemoryStore::new();
@@ -191,10 +272,14 @@ async fn ambiguous_delete_does_not_starve_or_resurrect_dirty_files() {
         let node = fs.lookup(1, key).await.unwrap();
         fs.write(node.ino, 0, b"new").await.unwrap();
     }
+    // The failed first attempt leaves the old generation in place. Otherwise
+    // the retry would confirm absence without issuing another DELETE.
+    store.retain_deleted.store(true, Ordering::SeqCst);
     store
         .delete_applied_error_once
         .store(true, Ordering::SeqCst);
     assert!(fs.unlink(1, "gone", false).await.is_err());
+    store.retain_deleted.store(false, Ordering::SeqCst);
     store
         .delete_applied_error_once
         .store(true, Ordering::SeqCst);

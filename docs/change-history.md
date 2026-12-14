@@ -19,8 +19,11 @@ Follow-up: keep cold misses within the waiting group, preserve marker freshness
 and avoid type resolution or ordered lookahead for directory emptiness. Snapshot
 pending deletes and dirty names together, revalidate rejected delete intents,
 and share charged extent trees until a writer edits a pinned generation. Rust
-source API: `Namespace.tombstones` is private to enforce expiry order and
-`WriterState.extents` now exposes read-only map access through `Extents`.
+source API: `Namespace.tombstones` is private to enforce expiry order (use
+`hidden`); `WriterState.extents` exposes read-only map access through `Extents`.
+After a burst the empty tombstone table releases its peak allocation. S3
+extensions now use native trust roots like the SDK. Known objects require
+`Store::delete_if_match` for unlink; the default refuses an unsafe fallback.
 
 ## v0.1.23: keep validated L2 reads available during slow population
 

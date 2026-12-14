@@ -2176,13 +2176,23 @@ impl S3 {
     }
 
     pub async fn delete(&self, key: &str) -> Result<()> {
+        self.delete_object(key, None).await
+    }
+
+    pub(super) async fn delete_object(&self, key: &str, etag: Option<&str>) -> Result<()> {
         self.client
             .delete_object()
             .bucket(&self.bucket)
             .key(self.key(key)?)
+            .set_if_match(etag.map(str::to_owned))
             .send()
             .await
-            .map_err(|e| backend("DELETE", e.as_service_error().and_then(|e| e.code()), &e))?;
+            .map_err(|e| {
+                if etag.is_some() && e.raw_response().is_some_and(|r| r.status().as_u16() == 412) {
+                    return Error::Fs(libc::ESTALE);
+                }
+                backend("DELETE", e.as_service_error().and_then(|e| e.code()), &e)
+            })?;
         Ok(())
     }
 }

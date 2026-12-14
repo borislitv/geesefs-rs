@@ -240,6 +240,37 @@ impl MemoryStore {
             .map(|object| object.bytes.clone());
         bytes.unwrap_or_else(|| panic!("backend object {key:?} is missing"))
     }
+
+    async fn delete_object(&self, key: &str, expected: Option<&str>) -> Result<()> {
+        self.delete_calls.fetch_add(1, Ordering::Relaxed);
+        Self::barrier(&self.delete_pause).await;
+        if self.fail_delete.load(Ordering::Relaxed) {
+            return Err(Error::Backend {
+                operation: "delete",
+                code: "AccessDenied".into(),
+                message: "injected rejected DELETE".into(),
+            });
+        }
+        {
+            let mut objects = self.objects.lock().unwrap();
+            if let Some(etag) = expected
+                && objects.get(key).is_none_or(|o| o.etag != etag)
+            {
+                return Err(Error::Fs(libc::ESTALE));
+            }
+            if !self.retain_deleted.load(Ordering::Relaxed) {
+                objects.remove(key);
+            }
+        }
+        Self::barrier(&self.delete_response_pause).await;
+        if self
+            .delete_applied_error_once
+            .swap(false, Ordering::Relaxed)
+        {
+            return Err(Error::Timeout("injected applied DELETE response loss"));
+        }
+        Ok(())
+    }
 }
 
 pub async fn disk_filesystem(
@@ -633,26 +664,10 @@ impl Store for MemoryStore {
         Ok(etag)
     }
     async fn delete(&self, key: &str) -> Result<()> {
-        self.delete_calls.fetch_add(1, Ordering::Relaxed);
-        Self::barrier(&self.delete_pause).await;
-        if self.fail_delete.load(Ordering::Relaxed) {
-            return Err(Error::Backend {
-                operation: "delete",
-                code: "AccessDenied".into(),
-                message: "injected rejected DELETE".into(),
-            });
-        }
-        if !self.retain_deleted.load(Ordering::Relaxed) {
-            self.objects.lock().unwrap().remove(key);
-        }
-        Self::barrier(&self.delete_response_pause).await;
-        if self
-            .delete_applied_error_once
-            .swap(false, Ordering::Relaxed)
-        {
-            return Err(Error::Timeout("injected applied DELETE response loss"));
-        }
-        Ok(())
+        self.delete_object(key, None).await
+    }
+    async fn delete_if_match(&self, key: &str, etag: &str) -> Result<()> {
+        self.delete_object(key, Some(etag)).await
     }
     async fn list(
         &self,

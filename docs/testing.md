@@ -109,6 +109,10 @@ The SDK controls exercise opaque continuations, legal dot-prefixed names and
 resuming a permitted parent LIST when an exact child probe is denied. Writer
 controls cover a revoked DELETE, a pinned generation under pressure, multipart
 and single-part flushes with a constrained metadata budget.
+The guarded unlink controls cover a lost response, stale local intent and
+replacement before or during a retry. The SDK fixture checks If-Match on both
+attempts. A child process tests the same private CA and a name mismatch for SDK
+HEAD and signed extended LIST without changing the test runner's trust store.
 The public Go comparison also preserves Rust's stronger permission/getattr
 freshness instead of copying stale reference behavior.
 

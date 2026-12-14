@@ -24,6 +24,13 @@ rejected a private CA accepted by SDK HEAD. Disable bundled roots on this path
 so a custom CA bundle is not silently augmented. Keep the separate IAM client
 on its original bundled roots. No custom verifier or new certificate parser.
 
+Use the SDK's [DeleteObject If-Match](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-deletes.html)
+when unlinking known backing objects. Checking HEAD alone leaves a race between
+observation and mutation. The S3 service must enforce the condition, including
+on SDK retries. The [Yandex API description](https://yandex.cloud/en/docs/storage/s3/api-ref/object/delete)
+does not establish this property. Require exclusive write ownership for such
+endpoints; an ETag also cannot distinguish identical-content generations.
+
 Keep the supported fuser 0.18 transport. Foyer Storage 0.22.6 unconditionally
 requires fs4 0.13, and Foyer Memory requires foyer-intrusive-collections 0.10.0-dev.
 Neither fs2 nor the original intrusive-collections satisfies those package contracts.

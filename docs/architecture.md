@@ -135,6 +135,15 @@ An edit of a pinned generation first funds a private copy. A matching commit
 can release the live tree even if a reader still owns the snapshot. Charging
 this backing separately avoids a full-map admission for every narrow read.
 
+Unlink of a known object or marker sends its ETag on DELETE. After an ambiguous
+result, first HEAD the key: absence completes the intent, a changed ETag or size
+fails with ESTALE, and a matching observation still requires an atomic If-Match.
+A conflict invalidates clean metadata; an ambiguous dirty key stays pending and
+blocks PUT until reconciled. A rejected retry does not prove that the original
+request failed. This requires a service enforcing conditional DELETE; a matching
+ETag is not a version ID. Shared independent writers, rename races with external
+changes and identical-content replacements are not qualified.
+
 Local directory overlays seek directly between immediate children, skipping
 entire cached subtrees. Expired wide directories yield after at most 128 ordered
 scan steps per namespace critical section. Existing epoch/binding validation

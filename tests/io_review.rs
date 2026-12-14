@@ -658,6 +658,53 @@ fn client(server: &Server) -> S3 {
 }
 
 #[tokio::test]
+async fn sdk_unlink_keeps_the_etag_across_an_ambiguous_retry() {
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let config = MemoryStore::config(32);
+    let fs = Filesystem::new(config, Arc::new(client(&server))).unwrap();
+    let task = std::thread::spawn(move || {
+        for i in 0..4 {
+            let request = server.recv_timeout(DEADLINE).unwrap().unwrap();
+            assert!(request.url().contains("/bucket/prefix/file"));
+            match i {
+                0 | 2 => {
+                    assert_eq!(request.method(), &tiny_http::Method::Head);
+                    request
+                        .respond(
+                            Response::from_string("abc")
+                                .with_header(Header::from_bytes("ETag", "\"old\"").unwrap()),
+                        )
+                        .unwrap();
+                }
+                _ => {
+                    assert_eq!(request.method(), &tiny_http::Method::Delete);
+                    assert!(
+                        request
+                            .headers()
+                            .iter()
+                            .any(|h| h.field.equiv("If-Match") && h.value.as_str() == "\"old\"")
+                    );
+                    let (status, code) = if i == 1 {
+                        (503, "SlowDown")
+                    } else {
+                        (412, "PreconditionFailed")
+                    };
+                    request
+                        .respond(
+                            Response::from_string(format!("<Error><Code>{code}</Code></Error>"))
+                                .with_status_code(status),
+                        )
+                        .unwrap();
+                }
+            }
+        }
+    });
+    assert!(fs.unlink(1, "file", false).await.is_err());
+    assert!(matches!(fs.flush_all().await, Err(Error::Fs(libc::ESTALE))));
+    task.join().unwrap();
+}
+
+#[tokio::test]
 async fn sdk_range_rejects_contradictory_etag() {
     let server = Server::http("127.0.0.1:0").unwrap();
     let s = client(&server);

@@ -1212,7 +1212,7 @@ impl Filesystem {
         parent: Option<(u64, &str)>,
     ) -> Result<()> {
         let _gate = node.flush.lock().await;
-        {
+        let retry = {
             let ns = self.lock_namespace();
             let state = node.state.lock().unwrap();
             // A sweep is allowed to retry only an outstanding delete. A
@@ -1231,7 +1231,8 @@ impl Filesystem {
             {
                 return Err(Error::Fs(libc::ENOENT));
             }
-        }
+            ns.pending_deletes.contains_key(&key)
+        };
         let _reservation = MoveLease::begin_delete(&self.namespace, key.clone(), node.ino)?;
         {
             let ns = self.lock_namespace();
@@ -1259,15 +1260,22 @@ impl Filesystem {
         } else {
             key.clone()
         };
-        // Cancellation and ambiguous errors leave a bounded pending record, not
-        // an irreversibly hidden/deleted dirty inode. Retrying unlink reconciles
-        // the idempotent DELETE while recreation and conflicting moves stay out.
-        if let Err(error) = self.store.delete(&remote_key).await {
-            // A modeled rejection is not an ambiguous applied DELETE. Restore
-            // ordinary lookup on authorization/validation failures only.
-            if matches!(&error,Error::Backend{code,..} if matches!(code.as_str(),"AccessDenied"|"InvalidAccessKeyId"|"SignatureDoesNotMatch"|"InvalidArgument"|"InvalidRequest"))
-            {
+        if let Err(error) = self.delete_backing(&node, &remote_key, retry).await {
+            // A rejected retry says nothing about whether the original applied.
+            // Never hand an ambiguous dirty key back to the PUT sweep.
+            let rejected = matches!(&error, Error::Unsupported(_))
+                || matches!(&error, Error::Backend {code,..} if matches!(code.as_str(),
+                    "AccessDenied" | "InvalidAccessKeyId" | "SignatureDoesNotMatch" | "InvalidArgument" | "InvalidRequest"));
+            let stale = matches!(error, Error::Fs(libc::ESTALE));
+            if (!retry && rejected) || stale {
                 let mut ns = self.lock_namespace();
+                let mut state = node.state.lock().unwrap();
+                if stale {
+                    if state.durable != state.version {
+                        return Err(error);
+                    }
+                    state.metadata_known = false;
+                }
                 ns.remove_pending_delete(&key);
                 ns.remove_tombstone(&key);
                 ns.changed(&key);
@@ -1286,6 +1294,37 @@ impl Filesystem {
         state.durable = state.version;
         ns.track_dirty(node.ino, &state);
         Ok(())
+    }
+
+    async fn delete_backing(&self, node: &Inode, key: &str, retry: bool) -> Result<()> {
+        let remote = node.state.lock().unwrap().remote.clone();
+        if retry {
+            // An earlier attempt may already have applied. Check for absence
+            // or replacement first; If-Match closes the subsequent HEAD race.
+            match self.store.head(key).await {
+                Err(error) if not_found(&error) => return Ok(()),
+                Err(error) => return Err(error),
+                Ok(head)
+                    if remote
+                        .as_ref()
+                        .is_none_or(|old| old.etag != head.etag || old.size != head.size) =>
+                {
+                    return Err(Error::Fs(libc::ESTALE));
+                }
+                Ok(_) => {}
+            }
+        }
+        let Some(remote) = remote else {
+            // No committed generation for a local file or implicit directory.
+            return self.store.delete(key).await;
+        };
+        if matches!(remote.etag.trim(), "" | "*") {
+            return Err(Error::Fs(libc::ESTALE));
+        }
+        match self.store.delete_if_match(key, &remote.etag).await {
+            Err(error) if not_found(&error) => Ok(()),
+            result => result,
+        }
     }
 
     pub async fn rename(

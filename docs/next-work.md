@@ -17,7 +17,7 @@ the next upgrade, reinsertion recovery and progress with no clean regions.
 
 ## 1. Sustained read-only functionality and memory
 
-The [2026-11-13 operator scope](project-brief.md#current-operator-scope--2026-11-13)
+The [2026-11-13 operator scope](project-brief.md#previous-operator-scope--2026-11-13)
 authorizes the next release and the existing withdrawn-reader update. Finish its
 same-inventory L2 overflow test and repeat a complete `du`, using real files and
 independent current-source/FUSE hashes for approximately 2% of read events.

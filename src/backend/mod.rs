@@ -161,6 +161,10 @@ pub trait Store: Send + Sync + 'static {
     async fn abort_upload(&self, key: &str, upload: &str) -> Result<()>;
     async fn copy(&self, source: &str, destination: &str, etag: &str) -> Result<String>;
     async fn delete(&self, key: &str) -> Result<()>;
+    /// Delete only the observed backing. Never emulate this with HEAD + DELETE.
+    async fn delete_if_match(&self, _key: &str, _etag: &str) -> Result<()> {
+        Err(Error::Unsupported("conditional DELETE".into()))
+    }
     async fn list(
         &self,
         prefix: &str,
@@ -286,6 +290,9 @@ impl Store for s3::S3 {
     }
     async fn delete(&self, key: &str) -> Result<()> {
         self.delete(key).await
+    }
+    async fn delete_if_match(&self, key: &str, etag: &str) -> Result<()> {
+        self.delete_object(key, Some(etag)).await
     }
     async fn list(
         &self,

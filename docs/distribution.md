@@ -41,7 +41,6 @@ target, changed dependency graph or filesystem acceptance.
 
 | Locked component | Notices retained in its source package |
 | --- | --- |
-| `tikv-jemalloc-sys 0.7.1+5.3.1-0-g81034ce1f1373e37dc865038e1bc8eeecf559ce8` | Wrapper MIT/Apache-2.0 files and `jemalloc/COPYING` (BSD-2-Clause; Jason Evans, Mozilla, Facebook). |
 | `aws-lc-rs 1.18.2`, `aws-lc-sys 0.46.0` | Root and bundled `aws-lc/LICENSE`, covering AWS-LC/BoringSSL/OpenSSL and embedded arithmetic/entropy code; retain third-party files and file-level notices. Use the applicable permissive alternatives identified there. |
 | `ring 0.16.20` | Full `LICENSE`, including ISC, OpenSSL/SSLeay acknowledgments and the compiled fiat-crypto MIT notice. |
 | `ring 0.17.14` | `LICENSE`, `LICENSE-other-bits`, `LICENSE-BoringSSL`, once_cell MIT/Apache texts and file-level notices. |

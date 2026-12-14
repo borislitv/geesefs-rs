@@ -13,10 +13,6 @@ use support::MemoryStore;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[global_allocator]
-#[cfg(not(feature = "system-allocator"))]
-static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
-#[global_allocator]
-#[cfg(feature = "system-allocator")]
 static ALLOCATOR: &stats_alloc::StatsAlloc<std::alloc::System> = &stats_alloc::INSTRUMENTED_SYSTEM;
 
 fn sample(text: &str, name: &str) -> f64 {
@@ -69,12 +65,8 @@ async fn independent_source_reads_and_scrapes_have_distinct_accounting() {
         sample(&text, "process_resident_memory_bytes") > 1024. * 1024.,
         "RSS must be bytes, not KiB"
     );
-    let allocated = if cfg!(feature = "system-allocator") {
-        "geesefs_system_requested_bytes"
-    } else {
-        "geesefs_jemalloc_allocated_bytes"
-    };
-    assert!(sample(&text, allocated) > 0.);
+    assert!(sample(&text, "geesefs_system_requested_bytes") > 0.);
+    assert!(!text.contains("geesefs_jemalloc_"));
     assert_eq!(sample(&text, "geesefs_diagnostics_enabled"), 1.);
     assert!(sample(&text, "geesefs_process_cpu_seconds_total{mode=\"user\"}") >= 0.);
     assert!(sample(&text, "geesefs_process_cpu_seconds_total{mode=\"system\"}") >= 0.);

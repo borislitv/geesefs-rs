@@ -9,10 +9,6 @@ use std::{
 };
 
 #[global_allocator]
-#[cfg(not(feature = "system-allocator"))]
-static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
-#[global_allocator]
-#[cfg(feature = "system-allocator")]
 static ALLOCATOR: &stats_alloc::StatsAlloc<std::alloc::System> = &stats_alloc::INSTRUMENTED_SYSTEM;
 
 /// Exercise fuser's real parsing, reply ownership and Drop without a kernel mount.
@@ -2504,7 +2500,7 @@ fn observer_cost_diagnostic() {
             "latencies_ns": latencies, "p50_ns": percentile(50), "p95_ns": percentile(95), "p99_ns": percentile(99),
             "backend_heads": heads, "backend_reads": reads, "scrape_mean_ns": scrape_ns,
             "scrape_bytes": scrape_bytes, "series": series,
-            "allocator": if cfg!(feature = "system-allocator") { "system" } else { "jemalloc" },
+            "allocator": "system",
             "process_status": std::fs::read_to_string("/proc/self/status").unwrap().lines()
                 .filter(|line| line.starts_with("VmRSS:") || line.starts_with("VmHWM:")).collect::<Vec<_>>(),
             "allocation": geesefs_rs::metrics::allocation_stats(),

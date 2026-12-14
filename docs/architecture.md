@@ -314,9 +314,9 @@ barriers, cancellation and writer recovery. Real HTTP and mounted fixtures cover
 the wiring that memory-store tests cannot prove. CI library checks, representative
 benchmarks and actual-service compatibility are distinct gates.
 
-Default release builds use jemalloc and ThinLTO with one codegen unit. The
-`system-allocator` feature is an explicit alternative with differently scoped
-counters. RSS, live allocator use and cgroup file/kernel memory are not
+Release builds use the system allocator and ThinLTO with one codegen unit. The
+`system-allocator` feature remains a compatibility alias. Requested allocation
+bytes, RSS and cgroup file/kernel memory are not
 interchangeable. Current measured losses and remaining compatibility work are
 recorded in [next work](next-work.md); removing retained clean payload is an
 ownership change, not proof of whole-filesystem speed or memory acceptance.

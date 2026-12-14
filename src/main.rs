@@ -11,11 +11,6 @@ use geesefs_rs::{
 use std::{sync::Arc, time::Duration};
 
 #[global_allocator]
-#[cfg(not(feature = "system-allocator"))]
-static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
-
-#[global_allocator]
-#[cfg(feature = "system-allocator")]
 static ALLOCATOR: &stats_alloc::StatsAlloc<std::alloc::System> = &stats_alloc::INSTRUMENTED_SYSTEM;
 
 fn spawn_stats(

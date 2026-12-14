@@ -1,11 +1,32 @@
 # Dependency decisions
 
 Use public maintained crates and supported APIs before custom infrastructure.
-Cargo.lock pins exact public registry packages and the explicitly authorized
-public Foyer correction below; no internal code is copied,
+Cargo.lock pins exact public registry packages, including unmodified Foyer.
+No internal code is copied,
 translated, vendored or linked. This package forbids unsafe code in every target.
 License declarations are checked; the complete binary-distribution notice audit
 remains outstanding. See LICENSE and NOTICE for source attribution.
+
+## Registry and runtime simplification — 2026-12-14
+
+Use the platform allocator and the existing [stats_alloc 0.1.10](https://docs.rs/stats_alloc/0.1.10/)
+(MIT) instrumentation for all builds. Unprefixed jemallocator 0.5.4 also comes from
+TiKV. Requested bytes exclude retention and native allocations; remove the TiKV
+bindings and their page gauges rather than approximating unavailable values.
+Keep `system-allocator` as a build-compatible no-op.
+
+The [S3 SDK 1.155.0](https://docs.rs/crate/aws-sdk-s3/1.155.0/features) default HTTPS
+client already selects Smithy's Rustls/AWS-LC connector. Its separate `rustls`
+feature brings in legacy Hyper 0.14; no caller selects that connector.
+Keep the supported fuser 0.18 transport. Foyer Storage 0.22.6 unconditionally
+requires fs4 0.13, and Foyer Memory requires foyer-intrusive-collections 0.10.0-dev.
+Neither fs2 nor the original intrusive-collections satisfies those package contracts.
+Retain the published graph without path, Git or source patches.
+
+Use Tokio's existing keyed coordination primitives and owned permits for in-flight
+work. An exact-key cache does not model a partial read interval, a namespace
+generation or an enqueue fence. Use standard ordered ranges for non-overlapping
+extents and active chunks, without an additional cache engine or retention tier.
 
 ## Aggregate disk-cache funding — 2026-11-15
 
@@ -319,7 +340,7 @@ separate from daemon RSS.
 | Persistent region recency | [lru 0.19.0](https://docs.rs/lru/0.19.0/lru/) (MIT): bounded region-recency bookkeeping in the disk-cache policy; it does not retain clean RAM payload. |
 | Streaming/owners | bytes 1.12.1, futures-util 0.3.34, tokio-util 0.7.20 (MIT OR Apache-2.0): immutable owners and maintained stream/I/O adapters. Small charged Block views retain complete backing permits. |
 | Parsing/configuration | quick-xml 0.42.0 (MIT), clap/serde/serde_json/percent-encoding/thiserror (MIT OR Apache-2.0): bounded schema and compatibility adapters, not new parsers. |
-| OS/allocator | rustix 1.1.5 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT) safe process APIs; tikv jemalloc 0.7 (MIT OR Apache-2.0) default allocator/statistics. No local unsafe/FFI. |
+| OS/allocator | rustix 1.1.5 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT) safe process APIs; system allocator with stats_alloc 0.1.10 (MIT). No local unsafe/FFI. |
 | System comparison | stats_alloc 0.1.10 (MIT) delegates to System; six requested-allocation counters are not native heap/RSS. peak_alloc was rejected because its realloc/calloc implementation changes the measured behavior. |
 | Fixtures | tiny_http 0.12 (MIT OR Apache-2.0), rcgen/tempfile (MIT OR Apache-2.0), Moto and SeaweedFS (Apache-2.0); real HTTP/TLS boundaries plus faithful gated storage fakes. |
 | CPU accounting | psutil 7.2.2 (BSD-3-Clause) process counters and owned cgroup `cpu.stat`; wall time is not CPU consumed. |

@@ -6,11 +6,6 @@ use std::{sync::atomic::Ordering, time::Duration};
 use support::MemoryStore;
 
 #[global_allocator]
-#[cfg(not(feature = "system-allocator"))]
-static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
-
-#[global_allocator]
-#[cfg(feature = "system-allocator")]
 static ALLOCATOR: &stats_alloc::StatsAlloc<std::alloc::System> = &stats_alloc::INSTRUMENTED_SYSTEM;
 
 #[tokio::test]
@@ -187,7 +182,7 @@ async fn clean_refresh_and_writer_residency_diagnostic() {
         assert_eq!(store.read_calls.load(Ordering::SeqCst), 0);
         println!("namespace_representation_json={}", serde_json::json!({
             "entries": entries, "metadata_enabled": enabled,
-            "allocator": if cfg!(feature = "system-allocator") { "system" } else { "jemalloc" },
+            "allocator": "system",
             "baseline_with_seeded_backend": baseline, "clean": clean,
             "refreshed": refreshed, "ten_percent_sparse_writers": writers,
             "populate_wall_ns": clean_ns, "refresh_wall_ns": refresh_ns,

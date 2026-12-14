@@ -11,13 +11,14 @@ repository = "https://github.com/borislitv/geesefs-rs"
 unsafe_code = "forbid"
 
 [features]
-system-allocator = ["dep:stats_alloc"]
+# Kept for existing build invocations. All binaries use the system allocator.
+system-allocator = []
 
 [dependencies]
 async-trait = "0.1"
 aws-config = { version = "=1.13.0", default-features = false, features = ["rt-tokio", "default-https-client"] }
 aws-smithy-async = "=1.3.1"
-aws-sdk-s3 = { version = "=1.155.0", default-features = false, features = ["rt-tokio", "rustls", "default-https-client"] }
+aws-sdk-s3 = { version = "=1.155.0", default-features = false, features = ["rt-tokio", "default-https-client"] }
 aws-smithy-types = "=1.9.0"
 aws-smithy-runtime-api = "=1.19.1"
 aws-runtime = "=1.10.2"
@@ -44,9 +45,7 @@ foyer = "=0.22.6"
 crc32fast = "1"
 libc = "0.2"
 rustix = { version = "=1.1.5", features = ["process", "fs", "param"] }
-tikv-jemallocator = { version = "=0.7.0", features = ["stats"] }
-tikv-jemalloc-ctl = { version = "=0.7.0", features = ["stats"] }
-stats_alloc = { version = "=0.1.10", optional = true }
+stats_alloc = "=0.1.10"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip"] }
 clap = { version = "4", features = ["derive"] }
 moka = { version = "=0.12.16", features = ["sync"] }

@@ -53,7 +53,7 @@ def check(binary, client, bucket, endpoint, environment, work):
         assert sample(text, 'geesefs_payload_used_bytes{lane="data"}') == 0
         assert "private-fixture-object" not in text
         allocation = json.loads(stats.read_text().splitlines()[0])
-        assert allocation["allocator"] in ("jemalloc", "system")
+        assert allocation["allocator"] == "system"
         assert allocation["allocated_bytes"] > 0
         assert "effective_budgets" in allocation
         receipt.update(pid=daemon.pid, metrics_url=url, allocator=allocation["allocator"])

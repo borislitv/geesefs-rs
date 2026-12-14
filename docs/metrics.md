@@ -254,11 +254,10 @@ traffic valid. A reader without complete measurements contributes neither operan
 | `geesefs_namespace_capacity_failures_total` | Inode admission failures without an eligible victim |
 | `process_resident_memory_bytes` | Linux process RSS, not whole-cgroup memory |
 | `geesefs_process_cpu_seconds_total{mode="user"\|"system"}` | Daemon CPU seconds from Linux self stat; system includes this process's kernel execution, not all kernel/client/cgroup work |
-| `geesefs_jemalloc_allocated_bytes` | Allocated size classes in the default allocator |
-| `geesefs_jemalloc_active_bytes` / `geesefs_jemalloc_resident_bytes` | Active/allocator-resident page accounting |
-| `geesefs_jemalloc_mapped_bytes` / `geesefs_jemalloc_retained_virtual_bytes` | Allocator virtual mappings; retained virtual bytes are not physical memory |
-| `geesefs_jemalloc_metadata_bytes` | Allocator metadata pages |
-| `geesefs_system_requested_bytes` | System-allocator build only: sampled net requested Rust bytes, excluding native allocations/retention |
+| `geesefs_system_requested_bytes` | Sampled net requested Rust bytes, excluding native allocations/retention |
+
+Older jemalloc page and size-class gauges have no system-allocator equivalents.
+Do not zero-fill missing series or splice them into requested-byte histories.
 
 Namespace cardinality is not metadata heap size. Negative-entry contents and
 directory page contents are not scanned. Allocator observations reuse the

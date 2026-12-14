@@ -5,6 +5,16 @@ Overall status is **UNACCEPTED**. Completed mechanisms belong in
 measurements retain their own source and statistical scope. This page lists
 actionable gaps rather than repeating their execution history.
 
+## TODO: published Foyer only
+
+Track released upstream versions for linear FileDevice partition accounting.
+In 0.22.6 both `allocated` and `create_partition` sum the preceding partitions
+on each iteration of `BlockManager::open`. Measure construction, scan and index
+costs separately on retained and new media before adopting a published fix.
+Keep the current region layout, native index and source fallback. Do not patch
+or fork Foyer. Recheck mandatory fs4 and intrusive-collections dependencies on
+the next upgrade, reinsertion recovery and progress with no clean regions.
+
 ## 1. Sustained read-only functionality and memory
 
 The [2026-11-13 operator scope](project-brief.md#current-operator-scope--2026-11-13)

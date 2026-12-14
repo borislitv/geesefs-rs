@@ -111,7 +111,8 @@ resuming a permitted parent LIST when an exact child probe is denied. Writer
 controls cover a revoked DELETE, a pinned generation under pressure, multipart
 and single-part flushes with a constrained metadata budget. `metadata_limits`
 grows sparse files until a WRITE is refused, then verifies all accepted bytes
-after fsync, including a two-part prefix with PATCH and unsupported-PATCH retry.
+after fsync, including a two-part prefix, unsupported PATCH and a temporary
+failure before the first or after two successful PATCH requests.
 The guarded unlink controls cover a lost response, stale local intent and
 replacement before or during a retry. The SDK fixture checks If-Match on both
 attempts. A child process tests the same private CA and a name mismatch for SDK

@@ -205,7 +205,12 @@ async fn sparse_growth_leaves_room_to_finish_a_committed_multipart_prefix() {
     use std::sync::atomic::Ordering;
 
     const STRIDE: usize = 16 * 1024;
-    for unsupported in [false, true] {
+    for (unsupported, fail_after) in [
+        (false, None),
+        (true, None),
+        (false, Some(0)),
+        (false, Some(2)),
+    ] {
         let store = MemoryStore::new();
         store
             .patch_unsupported
@@ -231,6 +236,27 @@ async fn sparse_growth_leaves_room_to_finish_a_committed_multipart_prefix() {
         assert!((1024..2048).contains(&accepted));
         let size = (accepted - 1) * STRIDE + 1;
         assert_eq!(file.attr().size, size as u64);
+        if let Some(after) = fail_after {
+            store.fail_patch_after.store(after, Ordering::Relaxed);
+            assert!(matches!(
+                fs.fsync(file.ino).await,
+                Err(Error::Backend {
+                    operation: "PATCH",
+                    ..
+                })
+            ));
+            assert_eq!(store.patch_calls.load(Ordering::Relaxed), after + 1);
+            let prefix = store.bytes("sparse").len();
+            assert!((10 * 1024 * 1024..size).contains(&prefix));
+            assert_eq!(
+                fs.read(file.ino, (size - 1) as u64, 1)
+                    .await
+                    .unwrap()
+                    .as_slice(),
+                b"x"
+            );
+            store.fail_patch_after.store(usize::MAX, Ordering::Relaxed);
+        }
         let sync = fs.fsync(file.ino).await;
         assert!(
             sync.is_ok(),

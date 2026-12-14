@@ -328,13 +328,11 @@ pub(crate) fn write_headroom(state: &State, config: &Config, end: u64) -> Result
         let put = upload_plan_bytes(snapshot, encoding, 2 * projection)
             + pending_bytes(key, RECEIPT_HEX_LEN);
         let patch = if bootstrap {
-            patch_plan_bytes(snapshot, encoding, 0) + prefix_owner + COMMIT_ETAG_SLACK
+            patch_plan_bytes(snapshot, encoding) + prefix_owner + COMMIT_ETAG_SLACK
         } else if config.enable_patch
             && let Some(remote) = &state.remote
         {
-            patch_plan_bytes(snapshot, encoding, state.extents.len() + 3)
-                + remote.bytes()
-                + COMMIT_ETAG_SLACK
+            patch_plan_bytes(snapshot, encoding) + remote.bytes() + COMMIT_ETAG_SLACK
         } else {
             0
         };
@@ -992,8 +990,32 @@ async fn refresh_conflict(
     Ok(())
 }
 
-fn patch_plan_bytes(snapshot: usize, encoding: usize, extents: usize) -> usize {
-    3 * (snapshot + encoding) + 4096 + (extents + 1) * size_of::<(u64, u64)>()
+fn patch_plan_bytes(snapshot: usize, encoding: usize) -> usize {
+    3 * (snapshot + encoding) + 4096
+}
+
+/// Merge adjacent mutations in order, keeping only the next interval live.
+/// The growing tail covers every extent starting in it, including sparse holes.
+fn patch_intervals(
+    extents: &Extents,
+    skip_before: u64,
+    remote_size: u64,
+    size: u64,
+) -> impl Iterator<Item = (u64, u64)> + '_ {
+    let keys = intersecting_keys(extents, skip_before, size.min(remote_size));
+    let tail = (size > remote_size).then_some((remote_size, size));
+    let mut ranges = extents
+        .range(keys)
+        .map(move |(&start, extent)| (start.max(skip_before), extent.end))
+        .chain(tail)
+        .peekable();
+    std::iter::from_fn(move || {
+        let (start, mut end) = ranges.next()?;
+        while let Some((_, right)) = ranges.next_if(|&(left, _)| left <= end) {
+            end = end.max(right);
+        }
+        Some((start, end))
+    })
 }
 
 async fn patch_snapshot(
@@ -1006,43 +1028,16 @@ async fn patch_snapshot(
     before: &mut Option<&mut BeforeMutation<'_>>,
 ) -> Result<Option<CachedRemote>> {
     let remote_size = snapshot.remote.as_ref().expect("PATCH eligibility").size;
-    // After committing a multipart prefix only the single growing tail remains.
-    let extents = if skip_before < remote_size {
-        snapshot.extents.len()
-    } else {
-        0
-    };
     let mut patch_metadata = snapshot.metadata_charge.budget().charge_with(|| {
         patch_plan_bytes(
             snapshot.metadata_bytes(),
             snapshot.metadata.encoding_bytes(),
-            extents,
         )
     })?;
-    // Dirty extents and a growing zero tail are the only requested mutations.
-    // Keep each request within a fixed payload lane; never materialize an object.
-    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(extents + 1);
-    let mut append = |start, end| {
-        if let Some(last) = merged.last_mut().filter(|last| start <= last.1) {
-            last.1 = last.1.max(end);
-        } else {
-            merged.push((start, end));
-        }
-    };
-    // The entire growing tail is one interval. Nothing beginning within it
-    // can add another PATCH, but an earlier extent can cross its left edge.
-    let keys = intersecting_keys(
-        &snapshot.extents,
-        skip_before,
-        snapshot.size.min(remote_size),
-    );
-    for (&start, e) in snapshot.extents.range(keys) {
-        append(start.max(skip_before), e.end);
-    }
-    if snapshot.size > remote_size {
-        append(remote_size, snapshot.size);
-    }
-    for (start, end) in merged {
+    // Keep the charged immutable tree while updating the snapshot's ETag.
+    // A retry can revisit the prefix without admitting a second full plan.
+    let extents = snapshot.extents.clone();
+    for (start, end) in patch_intervals(&extents, skip_before, remote_size, snapshot.size) {
         let mut offset = start;
         while offset < end {
             let (number, part) = config

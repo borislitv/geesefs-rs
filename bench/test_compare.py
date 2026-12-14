@@ -128,6 +128,7 @@ class GateTests(unittest.TestCase):
                             metrics['operations'] = 1000
                             self.runs.append({"baseline": revision, "state": state, "workload": name, "repetition": repetition,
                                               "implementation": implementation, "correctness": True, "metrics": metrics,
+                                              "allocator_definition": {"provider": implementation.split('-')[0], "scope": "fixture"},
                                                "limits": copy.deepcopy(self.config), "data_generation": {"sha256": "c" * 64},
                                                "mount_arguments": ["binary", "--memory-limit", "64", "--entry-limit", "100000"],
                                                "effective_budgets": {"payload_limit_bytes": 67108864, "cache_entry_limit": 100000},

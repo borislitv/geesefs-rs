@@ -169,11 +169,29 @@ def _ratio_summary(ratios):
             for metric, values in ratios.items() if values}
 
 
+def allocator_definitions(runs, arm):
+    """One stable measurement per arm. Unknown or mixed samples cannot qualify."""
+    definitions = {}
+    for run in runs:
+        value = run.get('allocator_definition')
+        if (not isinstance(value, dict) or not all(isinstance(value.get(key), str) and value[key].strip()
+                                                   for key in ('provider', 'scope'))
+                or definitions.setdefault(run[arm], value) != value):
+            definitions[run[arm]] = None
+    return definitions
+
+
 def _group_summary(config, indexed, key):
     ratios = {metric: [] for metric in REQUIRED_METRICS}
     controls = {metric: [] for metric in REQUIRED_METRICS}
     pooled = {"go": [], "go-control": [], "rust": []}
     errors = []
+    definitions = allocator_definitions((row for index, row in indexed.items() if index[:3] == key),
+                                        'implementation')
+    comparable = (definitions.get('rust') and definitions.get('go')
+                  and definitions['go'] == definitions.get('go-control'))
+    if not comparable:
+        errors.append(f"missing or inconsistent allocator definition: {key}")
     for repetition in range(config["repetitions"]):
         go = indexed.get((*key, repetition, "go"))
         rust = indexed.get((*key, repetition, "rust"))
@@ -185,7 +203,12 @@ def _group_summary(config, indexed, key):
         _include_pair(ratios, pooled, go, rust)
         if control:
             errors.extend(_include_control(controls, pooled, go, control, key))
+    if not comparable:
+        for metric in ('allocator_peak_bytes', 'allocator_steady_bytes'):
+            ratios[metric].clear()
+            controls[metric].clear()
     summary = _ratio_summary(ratios)
+    summary['allocator_definitions'] = definitions
     summary["pooled_latency_ms"] = {implementation: latency_percentiles(values)
                                     for implementation, values in pooled.items() if values}
     summary["paired_assessments"] = _assessments(config, ratios, controls)
@@ -547,6 +570,8 @@ def workload(path, name, config, client, bucket, prefix, endpoint, local, expect
 def allocator_rust(path, started_ns, finished_ns):
     series = SampledBytes()
     effective = None
+    definition = None
+    mixed = False
     if path.exists():
         with open(path) as stream:
             for line in stream:
@@ -554,10 +579,19 @@ def allocator_rust(path, started_ns, finished_ns):
                 if not started_ns <= item.get("unix_time_ns", -1) <= finished_ns:
                     continue
                 effective = item.get("effective_budgets")
+                provider, scope = item.get('allocator'), item.get('allocated_bytes_scope')
+                identity = (dict(provider=provider, scope=scope)
+                            if all(isinstance(s, str) and s.strip() for s in (provider, scope)) else None)
+                if series.count == 0:
+                    definition = identity
+                elif definition != identity:
+                    mixed = True
                 value = item.get('allocated_bytes')
                 series.record(value if type(value) is int else None,
                               late=item['unix_time_ns'] >= (started_ns + finished_ns) // 2)
-    return series.peak, series.late_mean if series.complete else None, effective
+    if mixed:
+        return None, None, effective, None
+    return series.peak, series.late_mean if series.complete else None, effective, definition
 
 
 def read_message(process, timeout=600):
@@ -701,9 +735,12 @@ def _measure_run(args, group_root, binaries, work, fixture, record):
                     consumer.stdin.flush()
             record["metrics"] = metrics
     if implementation == "rust":
-        peak, steady, effective = allocator_rust(stats, started_ns, finished_ns)
+        peak, steady, effective, definition = allocator_rust(stats, started_ns, finished_ns)
+        record['allocator_definition'] = definition
         record["metrics"].update(allocator_peak_bytes=peak, allocator_steady_bytes=steady)
         record["effective_budgets"] = effective
+    else:
+        record['allocator_definition'] = dict(provider='go', scope='sampled runtime.MemStats.HeapAlloc')
     record["correctness"] = True
 
 

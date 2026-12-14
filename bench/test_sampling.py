@@ -82,7 +82,8 @@ class RustAllocatorWindowTests(unittest.TestCase):
             path = Path(temporary) / 'allocator.jsonl'
             path.write_text(''.join(json.dumps({'unix_time_ns': at, 'allocated_bytes': size}) + '\n'
                                     for at, size in [(10, 30), (30, 90), (70, 50)]))
-            peak, late, _effective = compare.allocator_rust(path, 10, 100)
+            peak, late, _effective, definition = compare.allocator_rust(path, 10, 100)
+            self.assertIsNone(definition)
         self.assertEqual(peak, 90)
         self.assertEqual(late, 50)
 
@@ -92,6 +93,6 @@ class RustAllocatorWindowTests(unittest.TestCase):
                 path = Path(temporary) / 'allocator.jsonl'
                 path.write_text(''.join(json.dumps({'unix_time_ns': at, 'allocated_bytes': size}) + '\n'
                                        for at, size in rows))
-                peak, late, _effective = compare.allocator_rust(path, 10, 100)
+                peak, late, _effective, _definition = compare.allocator_rust(path, 10, 100)
                 self.assertIsNone(peak)
                 self.assertIsNone(late)

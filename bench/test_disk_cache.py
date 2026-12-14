@@ -88,13 +88,18 @@ class Contracts(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / 'stats.jsonl'
             complete = json.dumps(dict(unix_time_ns=150, allocated_bytes=41,
+                allocator='system', allocated_bytes_scope='net requested',
                 effective_budgets=dict(payload_limit_bytes=64, read_cache_policy_bytes=57))) + '\n'
             source = complete + '{"unix_time_ns":160,"allocated_bytes"'
             path.write_text(source)
-            peak, steady, budgets = disk.allocator_snapshot(path, 100, 200)
+            peak, steady, budgets, definition = disk.allocator_snapshot(path, 100, 200)
             self.assertEqual((peak, steady), (41, 41))
+            self.assertEqual(definition, {'provider': 'system', 'scope': 'net requested'})
             self.assertEqual(budgets, dict(payload_limit_bytes=64, read_cache_policy_bytes=57))
             self.assertEqual(path.read_text(), source)
+            path.write_text(complete + complete.replace('system', 'jemalloc'))
+            peak, steady, _, definition = disk.allocator_snapshot(path, 100, 200)
+            self.assertEqual((peak, steady, definition), (None, None, None))
             path.write_text(complete + '{malformed complete frame}\n')
             with self.assertRaises(json.JSONDecodeError):
                 disk.allocator_snapshot(path, 100, 200)
@@ -374,6 +379,7 @@ class Contracts(unittest.TestCase):
                                        case['workload'], case['state'])
             metrics.update(operation_plan=plan, cycles=plan['cycles'], bytes=plan['bytes'], operations=plan['operations'])
             row = dict(case, metrics=metrics, correctness=True, independent_mount=True,
+                allocator_definition={'provider': 'system', 'scope': 'net requested'},
                 effective_budgets={'payload_limit_bytes': 64 << 20,
                                      'data_shared_bytes': 32 << 20,
                                      'disk_cache_funding_bytes': (8 if candidate else 0) << 20})
@@ -401,6 +407,16 @@ class Contracts(unittest.TestCase):
         self.assertFalse(result['full_matrix_qualified'])
         self.assertFalse(result['summaries']['random/l2_hot_pagecache_cold_requested']['cold_state_evidence']['qualified'])
         hot = next(row for row in records if row['workload'] == 'sequential' and row['state'] == 'l2_hot_pagecache_hot' and row['arm'] == 'candidate')
+        original = hot['allocator_definition']
+        for definition in (None, dict(original, scope='size classes'), dict(original, provider='jemalloc')):
+            hot['allocator_definition'] = definition
+            screen = disk.summarize(records, config, 8, 8)
+            self.assertFalse(screen['qualified'])
+            group = screen['summaries']['sequential/l2_hot_pagecache_hot']
+            self.assertEqual(group['allocator_peak_bytes']['status'], 'incomparable')
+            self.assertEqual(group['allocator_steady_bytes']['ratios'], [])
+            self.assertEqual(group['throughput']['pairs'], 8)
+        hot['allocator_definition'] = original
         hot['cache_after']['l2_hit_bytes'] = 0
         self.assertFalse(disk.summarize(records, config, 8, 8)['qualified'], 'no validated L2 hit must never qualify')
         hot['cache_after']['l2_hit_bytes'] = 4096

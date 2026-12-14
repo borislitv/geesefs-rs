@@ -38,10 +38,13 @@ def summarize_metric(runs, metric):
 def summarize(report):
     grouped = defaultdict(list)
     for run in report.get("runs", []):
-        grouped[(run["baseline"], run["state"], run["workload"], run["implementation"])].append(run)
+        definition = run.get('allocator_definition') or {}
+        grouped[(run["baseline"], run["state"], run["workload"], run["implementation"],
+                 definition.get('provider') or '', definition.get('scope') or '')].append(run)
     groups = []
     for key, runs in sorted(grouped.items()):
         item = dict(zip(["baseline", "state", "workload", "implementation"], key))
+        item['allocator_definition'] = runs[0].get('allocator_definition')
         item.update(runs=len(runs), correct=sum(run.get("correctness") is True for run in runs),
                     errors=[{"repetition": run["repetition"], "error": run["error"]} for run in runs if run.get("error")])
         item["throughput_units"] = sorted({run.get("metrics", {}).get("throughput_unit", "unspecified") for run in runs})

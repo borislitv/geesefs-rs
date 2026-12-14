@@ -1215,6 +1215,15 @@ impl Filesystem {
         {
             let ns = self.lock_namespace();
             let state = node.state.lock().unwrap();
+            // A sweep is allowed to retry only an outstanding delete. A
+            // definitive rejection may have restored this very same inode.
+            if parent.is_none() && ns.pending_deletes.get(&key) != Some(&node.ino) {
+                return if state.deleted {
+                    Ok(())
+                } else {
+                    Err(self.again("delete_intent_changed"))
+                };
+            }
             if state.deleted
                 || state.key != key
                 || ns.names.get(key.as_str()) != Some(&node.ino)
@@ -1238,15 +1247,7 @@ impl Filesystem {
                 }
             }
         }
-        // An emptiness probe publishes no dirent types and holds this prefix's
-        // reservation; it must not recursively look up children through that lease.
-        if directory
-            && !self
-                .directory_chunk_inner(node.ino, "", 1, false, "")
-                .await?
-                .entries
-                .is_empty()
-        {
+        if directory && !self.directory_empty(node.ino, true).await? {
             return Err(Error::Fs(libc::ENOTEMPTY));
         }
         {
@@ -1331,8 +1332,7 @@ impl Filesystem {
                         libc::EISDIR
                     }));
                 }
-                if directory && !retry && !self.directory_chunk(target.ino, "", 1).await?.is_empty()
-                {
+                if directory && !retry && !self.directory_empty(target.ino, false).await? {
                     return Err(Error::Fs(libc::ENOTEMPTY));
                 }
                 Some(target)

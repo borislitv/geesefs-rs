@@ -148,6 +148,40 @@ async fn stalled_put_keeps_an_independent_flush_lane_available() {
 }
 
 #[tokio::test]
+async fn sweep_cannot_retry_a_rejected_unlink_or_ack_unwritten_bytes() {
+    use futures_util::FutureExt;
+    use std::sync::atomic::Ordering;
+
+    let store = MemoryStore::new();
+    store.seed("file", b"old");
+    let fs = store.filesystem(32);
+    let file = fs.lookup(1, "file").await.unwrap();
+    fs.write(file.ino, 0, b"new").await.unwrap();
+    let (seen, release) = store.pause_delete(false);
+    store.fail_delete.store(true, Ordering::SeqCst);
+    let mut unlink = Box::pin(fs.unlink(1, "file", false));
+    assert!(unlink.as_mut().now_or_never().is_none());
+    seen.await.unwrap();
+    let mut sweep = Box::pin(fs.flush_all());
+    assert!(sweep.as_mut().now_or_never().is_none());
+    release.send(()).unwrap();
+    assert!(unlink.await.is_err());
+    store.fail_delete.store(false, Ordering::SeqCst);
+    let result = sweep.await;
+    assert_eq!(store.delete_calls.load(Ordering::SeqCst), 1);
+    if result.is_ok() {
+        assert_eq!(store.bytes("file"), b"new");
+    } else {
+        assert!(matches!(
+            result,
+            Err(geesefs_rs::error::Error::Fs(libc::EAGAIN))
+        ));
+    }
+    fs.flush_all().await.unwrap();
+    assert_eq!(store.bytes("file"), b"new");
+}
+
+#[tokio::test]
 async fn ambiguous_delete_does_not_starve_or_resurrect_dirty_files() {
     use std::sync::atomic::Ordering;
     let store = MemoryStore::new();

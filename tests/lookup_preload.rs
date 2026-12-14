@@ -195,6 +195,27 @@ async fn cancellation_releases_preload_ownership_for_the_next_lookup() {
 }
 
 #[tokio::test]
+async fn create_does_not_queue_behind_an_unrelated_readers_preload() {
+    use futures_util::FutureExt;
+    use std::time::Duration;
+    let store = MemoryStore::new();
+    store.seed("existing", b"old");
+    let fs = filesystem(&store);
+    let (seen, release) = store.pause_list();
+    let mut lookup = Box::pin(fs.lookup(1, "existing"));
+    assert!(lookup.as_mut().now_or_never().is_none());
+    seen.await.unwrap();
+    let create = fs.create(1, "new", libc::S_IFREG | 0o600, None, 0);
+    let result = tokio::time::timeout(Duration::from_secs(1), create).await;
+    release.send(()).unwrap();
+    assert_eq!(lookup.await.unwrap().attr().size, 3);
+    assert_eq!(
+        result.unwrap().unwrap().ino,
+        fs.lookup(1, "new").await.unwrap().ino
+    );
+}
+
+#[tokio::test]
 async fn ordinary_creates_do_not_repeat_a_still_fresh_speculative_page() {
     let store = MemoryStore::new();
     let fs = filesystem(&store);

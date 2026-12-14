@@ -1,5 +1,22 @@
 use super::*;
 
+/// A proper prefix sorts before the boundary as a dirent, but the trailing
+/// slash can still put it beyond the raw wire high-water key.
+fn ambiguous_prefixes<'a>(
+    boundary: &'a str,
+    after: &'a str,
+    high: &'a str,
+) -> impl Iterator<Item = &'a str> {
+    boundary.char_indices().skip(1).filter_map(move |(i, ch)| {
+        let name = &boundary[..i];
+        (ch < '/'
+            && name > after
+            && crate::namespace::valid_component(name)
+            && name.bytes().chain([b'/']).gt(high.bytes()))
+        .then_some(name)
+    })
+}
+
 impl Filesystem {
     pub async fn directory_chunk(
         &self,
@@ -8,7 +25,7 @@ impl Filesystem {
         limit: usize,
     ) -> Result<Vec<DirEntry>> {
         Ok(self
-            .directory_chunk_inner(ino, after, limit, true, after)
+            .directory_remainder(ino, after, after, limit)
             .await?
             .entries)
     }
@@ -20,7 +37,7 @@ impl Filesystem {
         after: &str,
         limit: usize,
     ) -> Result<DirectoryRemainder> {
-        self.directory_chunk_inner(ino, page_after, limit, true, after)
+        self.directory_chunk_inner(ino, page_after, limit, after)
             .await
     }
 
@@ -65,6 +82,7 @@ impl Filesystem {
                 if entry.known {
                     state.replace_metadata(make(node.ino)?.state.into_inner().unwrap())?;
                 } else if entry.directory
+                    && self.config.no_dir_object
                     && state.remote.is_none()
                     && file_type(state.mode) == FileType::Directory
                 {
@@ -79,12 +97,55 @@ impl Filesystem {
         ns.try_install(key, make)
     }
 
-    pub(super) async fn directory_chunk_inner(
+    /// An existence check needs neither ordering nor a published child inode.
+    /// Only rmdir already holds the prefix lease when it reaches this point.
+    pub(super) async fn directory_empty(&self, ino: u64, leased: bool) -> Result<bool> {
+        let snapshot =
+            self.directory_snapshot(&self.lock_namespace(), ino, !leased, Instant::now())?;
+        let prefix = &snapshot.prefix;
+        if !self
+            .local_directory_entries(prefix, "", 1)
+            .await?
+            .is_empty()
+        {
+            return Ok(false);
+        }
+        let mut token = None;
+        loop {
+            let page = self.store.list(prefix, Some("/"), token.as_deref()).await?;
+            let keys = page
+                .objects
+                .iter()
+                .map(|o| &o.key)
+                .chain(&page.common_prefixes);
+            for key in keys {
+                let relative = key
+                    .strip_prefix(prefix)
+                    .ok_or_else(|| Error::InvalidResponse("directory prefix escape".into()))?;
+                if !relative.is_empty() && !self.lock_namespace().hidden(key.trim_end_matches('/'))
+                {
+                    return Ok(false);
+                }
+            }
+            token = page.next_token;
+            if token.is_none() {
+                break;
+            }
+        }
+        let ns = self.lock_namespace();
+        if snapshot.node.directory_epoch.load(Ordering::Relaxed) != snapshot.epoch
+            || ns.names.get(prefix.trim_end_matches('/')) != Some(&ino)
+        {
+            return Err(self.again("directory_generation_changed"));
+        }
+        Ok(true)
+    }
+
+    async fn directory_chunk_inner(
         &self,
         ino: u64,
         after: &str,
         limit: usize,
-        resolve_types: bool,
         resume_after: &str,
     ) -> Result<DirectoryRemainder> {
         // Reclaim expired cache owners before admitting any listing metadata,
@@ -93,10 +154,9 @@ impl Filesystem {
         let fetched = std::time::Instant::now();
         let mut snapshot = {
             let ns = self.lock_namespace();
-            let snapshot = self.directory_snapshot(&ns, ino, resolve_types, fetched)?;
-            if resolve_types
-                && let Some(page) =
-                    self.cached_directory_page(&ns, &snapshot, after, limit, resume_after)
+            let snapshot = self.directory_snapshot(&ns, ino, true, fetched)?;
+            if let Some(page) =
+                self.cached_directory_page(&ns, &snapshot, after, limit, resume_after)
             {
                 let mut remainder = page.remainder(resume_after)?;
                 remainder.inodes = page
@@ -111,7 +171,7 @@ impl Filesystem {
         let mut selected = self
             .local_directory_entries(&snapshot.prefix, after, limit)
             .await?;
-        let slurped = if resolve_types && !self.config.stat_cache_ttl.is_zero() && limit > 0 {
+        let slurped = if !self.config.stat_cache_ttl.is_zero() && limit > 0 {
             self.subtree_directory_entries(&snapshot.prefix, after, limit, &mut selected)
                 .await?
         } else {
@@ -125,11 +185,9 @@ impl Filesystem {
         }
         // Standard LIST cannot supply a safe concrete fuser type. Resolve only
         // this bounded page; extended authoritative metadata avoids these HEADs.
-        if resolve_types {
-            self.resolve_directory_types(ino, &mut selected).await?;
-        }
+        self.resolve_directory_types(ino, &mut selected).await?;
         let (page, inodes) = self
-            .publish_directory_page(snapshot, after, limit, selected, resolve_types)
+            .publish_directory_page(snapshot, after, limit, selected)
             .await?;
         let mut remainder = page.remainder(resume_after)?;
         remainder.inodes = inodes;
@@ -140,7 +198,7 @@ impl Filesystem {
         &self,
         ns: &Namespace,
         ino: u64,
-        resolve_types: bool,
+        check_busy: bool,
         fetched: std::time::Instant,
     ) -> Result<DirectorySnapshot> {
         let node = ns.get(ino)?;
@@ -151,7 +209,7 @@ impl Filesystem {
         if state.deleted {
             return Err(Error::Fs(libc::ENOENT));
         }
-        if resolve_types && (ns.is_moving(&state.key) || ns.is_deleting(&state.key)) {
+        if check_busy && (ns.is_moving(&state.key) || ns.is_deleting(&state.key)) {
             return Err(self.again("directory_binding_busy"));
         }
         let prefix = if state.key.is_empty() {
@@ -459,8 +517,9 @@ impl Filesystem {
         }
         let mut token = None;
         let mut lookahead = false;
+        let mut parent_only = false;
         let start_after = (!after.is_empty()).then(|| format!("{prefix}{after}"));
-        loop {
+        'pages: loop {
             let page = self
                 .store
                 .list_after(prefix, Some("/"), token.as_deref(), start_after.as_deref())
@@ -470,41 +529,52 @@ impl Filesystem {
             if next_token.is_none() {
                 break;
             }
+            token = next_token;
             if selected.len() == limit
                 && let Some((last, _)) = selected.last_key_value()
                 && *last <= page_last
             {
-                // Only a proper prefix of the boundary name can still sort
-                // before it as a dirent but after the wire high-water mark.
-                let boundary = last.clone();
-                let mut unresolved = boundary
-                    .char_indices()
-                    .skip(1)
-                    .filter_map(|(i, ch)| {
-                        let name = &boundary[..i];
-                        (ch < '/'
-                            && name > after
-                            && !selected.contains_key(name)
-                            && format!("{name}/") > page_last)
-                            .then_some(name)
-                    })
-                    .peekable();
-                if unresolved.peek().is_none() {
+                if !ambiguous_prefixes(last, after, &page_last)
+                    .any(|name| !selected.contains_key(name))
+                {
                     break;
+                }
+                if parent_only {
+                    continue;
                 }
                 if lookahead {
                     // Bound work for long runs of pkg-* keys: one extra wire
                     // page, then exact subtree probes rather than a full scan.
-                    let names: Vec<_> = unresolved.collect();
-                    for name in names {
+                    // Retain one boundary, the high-water key and at most one
+                    // probe path. No per-character queue survives the await.
+                    let Ok(_plan) = self
+                        .metadata
+                        .charge(2 * last.len() + page_last.len() + prefix.len() + 1)
+                    else {
+                        parent_only = true;
+                        continue;
+                    };
+                    let boundary = last.clone();
+                    for name in ambiguous_prefixes(&boundary, after, &page_last) {
                         if selected
                             .last_key_value()
                             .is_none_or(|(last, _)| name >= last.as_str())
                         {
                             break;
                         }
+                        if selected.contains_key(name) {
+                            continue;
+                        }
                         let directory = format!("{prefix}{name}/");
-                        let page = self.store.list(&directory, Some("/"), None).await?;
+                        let page = match self.store.list(&directory, Some("/"), None).await {
+                            // A policy may allow a listing only at the parent
+                            // prefix. Continue its cursor, never infer absence.
+                            Err(Error::Backend { code, .. }) if code == "AccessDenied" => {
+                                parent_only = true;
+                                continue 'pages;
+                            }
+                            other => other?,
+                        };
                         if !page.objects.is_empty() || !page.common_prefixes.is_empty() {
                             let page = crate::backend::extended_list::ListPage {
                                 common_prefixes: vec![directory],
@@ -524,7 +594,6 @@ impl Filesystem {
                 }
                 lookahead = true;
             }
-            token = next_token;
         }
         Ok(())
     }
@@ -548,51 +617,60 @@ impl Filesystem {
             .and_then(|key| key.strip_prefix(prefix))
             .unwrap_or_default()
             .to_owned();
-        for entry in page
-            .objects
-            .into_iter()
-            .filter(|o| o.key != prefix)
-            .map(|object| {
-                let (mut key, mut entry) = listed_object(object, fetched, &self.metadata)?;
-                share_listed_owners(&self.lock_namespace(), &mut key, &mut entry);
-                Ok((key, entry))
-            })
-            .chain(page.common_prefixes.into_iter().map(|mut p| {
-                let mut charge = self
-                    .metadata
-                    .charge(std::mem::size_of::<DirectoryMetadata>() + 2 * p.len() + 128)?;
-                p.truncate(p.trim_end_matches('/').len());
-                let p = crate::metadata_budget::SharedKey::from_admitted(p, &mut charge)?;
-                Ok((
-                    p.clone(),
-                    DirectoryMetadata {
-                        _metadata_charge: charge,
-                        directory: true,
-                        head: None,
-                        last_modified: None,
-                        key: Some(p),
-                        known: false,
-                        fetched,
-                    },
-                ))
-            }))
-        {
-            let (name, entry) = entry?;
-            let Some(name) = name.strip_prefix(prefix) else {
+        // Validate the wire key but do not convert or admit a losing object's
+        // metadata. Compare the projected name (without a marker slash).
+        let candidate = |key: &str, selected: &DirectorySelection| -> Result<Option<String>> {
+            let Some(name) = key.strip_prefix(prefix) else {
                 return Err(Error::InvalidResponse("directory prefix escape".into()));
             };
             let name = name.trim_end_matches('/');
-            if !direct_directory_name(name) {
-                continue;
+            if !direct_directory_name(name) || name <= after {
+                return Ok(None);
             }
-            if name <= after {
-                continue;
+            if !crate::namespace::valid_component(name) {
+                return Err(Error::Fs(libc::EINVAL));
             }
-            let full = child(prefix.trim_end_matches('/'), name)?;
-            if self.lock_namespace().hidden(&full) {
-                continue;
+            if selected.len() == limit
+                && selected
+                    .last_key_value()
+                    .is_some_and(|(last, _)| name >= last.as_str())
+                || selected.contains_key(name)
+                || self.lock_namespace().hidden(key.trim_end_matches('/'))
+            {
+                return Ok(None);
             }
-            selected.entry(name.into()).or_insert(entry);
+            Ok(Some(name.to_owned()))
+        };
+        for object in page.objects {
+            let Some(name) = candidate(&object.key, selected)? else {
+                continue;
+            };
+            let (mut key, mut entry) = listed_object(object, fetched, &self.metadata)?;
+            share_listed_owners(&self.lock_namespace(), &mut key, &mut entry);
+            selected.insert(name, entry);
+            trim_directory_selection(selected, limit);
+        }
+        for mut p in page.common_prefixes {
+            let Some(name) = candidate(&p, selected)? else {
+                continue;
+            };
+            let mut charge = self
+                .metadata
+                .charge(size_of::<DirectoryMetadata>() + 2 * p.len() + 128)?;
+            p.truncate(p.trim_end_matches('/').len());
+            let p = crate::metadata_budget::SharedKey::from_admitted(p, &mut charge)?;
+            selected.insert(
+                name,
+                DirectoryMetadata {
+                    _metadata_charge: charge,
+                    directory: true,
+                    head: None,
+                    last_modified: None,
+                    key: Some(p),
+                    known: false,
+                    fetched,
+                },
+            );
             trim_directory_selection(selected, limit);
         }
         Ok((page_last, page.next_token))
@@ -673,7 +751,6 @@ impl Filesystem {
         after: &str,
         limit: usize,
         selected: DirectorySelection,
-        resolve_types: bool,
     ) -> Result<(Arc<DirectoryPage>, Vec<Arc<Inode>>)> {
         // LIST/type resolution may have outlived previously cached pages.
         self.directory_pages.run_pending_tasks();
@@ -741,7 +818,7 @@ impl Filesystem {
         {
             return Err(self.again("directory_generation_changed"));
         }
-        if resolve_types && page.fetched.elapsed() < self.config.stat_cache_ttl {
+        if page.fetched.elapsed() < self.config.stat_cache_ttl {
             self.directory_pages
                 .insert((ino, snapshot.epoch, after.into(), limit), page.clone());
             self.directory_pages.run_pending_tasks();

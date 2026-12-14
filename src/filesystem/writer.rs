@@ -1,7 +1,24 @@
 use super::*;
 
+type PendingDeletes = Vec<(String, Result<Arc<Inode>>)>;
+
+fn pending_deletes(ns: &Namespace) -> PendingDeletes {
+    ns.pending_deletes
+        .iter()
+        .map(|(key, ino)| (key.clone(), ns.get(*ino)))
+        .collect()
+}
+
 impl Filesystem {
     pub async fn fsync(&self, ino: u64) -> Result<()> {
+        self.fsync_before(ino, None).await
+    }
+
+    async fn fsync_before(
+        &self,
+        ino: u64,
+        before: Option<&mut write::BeforeMutation<'_>>,
+    ) -> Result<()> {
         let node = self.node(ino)?;
         let _gate = node.flush.lock().await;
         let key = node.state.lock().unwrap().key.clone();
@@ -12,11 +29,7 @@ impl Filesystem {
         if busy {
             return Err(self.again("fsync_binding_busy"));
         }
-        self.flush_node_locked(&node).await
-    }
-
-    async fn flush_node_locked(&self, node: &Inode) -> Result<()> {
-        self.flush_node_locked_before(node, None).await
+        self.flush_node_locked_before(&node, before).await
     }
 
     pub(super) async fn flush_node_locked_before(
@@ -72,9 +85,11 @@ impl Filesystem {
     pub async fn flush_all(&self) -> Result<()> {
         // A pending DELETE owns its subtree for the entire sweep, even when
         // reconciliation fails. fsync rechecks intervening moves and deletes.
-        let nodes = self.lock_namespace().flush_candidates();
-        let (deletes, writes) =
-            tokio::join!(self.reconcile_pending_deletes(), self.flush_nodes(nodes));
+        let (pending, nodes) = {
+            let ns = self.lock_namespace();
+            (pending_deletes(&ns), ns.flush_candidates())
+        };
+        let (deletes, writes) = tokio::join!(self.retry_deletes(pending), self.flush_nodes(nodes));
         deletes.and(writes)
     }
 
@@ -82,15 +97,45 @@ impl Filesystem {
         // Borrow these futures: cancellation drops outstanding work through
         // the normal fsync path, including multipart abort ownership.
         let mut jobs = futures_util::stream::iter(nodes.into_iter().enumerate())
-            .map(|(index, node)| async move { (index, self.fsync(node.ino).await) })
+            .map(|(index, node)| async move {
+                let mut attempted = false;
+                let result = self
+                    .fsync_before(
+                        node.ino,
+                        Some(&mut || {
+                            attempted = true;
+                            Ok(())
+                        }),
+                    )
+                    .await;
+                (index, node, attempted, result)
+            })
             .buffer_unordered(self.config.max_flushers);
         let mut first = None;
-        while let Some((index, result)) = jobs.next().await {
+        let mut record = |index, result| {
             if let Err(error) = result
                 && first.as_ref().is_none_or(|(earlier, _)| index < *earlier)
             {
                 first = Some((index, error));
             }
+        };
+        let mut deferred = Vec::new();
+        while let Some((index, node, attempted, result)) = jobs.next().await {
+            if !attempted
+                && self.metadata.enabled()
+                && self.config.max_flushers > 1
+                && matches!(result, Err(Error::Fs(libc::ENOMEM)))
+            {
+                deferred.push((index, node));
+            } else {
+                record(index, result);
+            }
+        }
+        // A sibling may have held the request's temporary metadata headroom.
+        // Retry once in order, never replay a possibly applied mutation.
+        deferred.sort_unstable_by_key(|(index, _)| *index);
+        for (index, node) in deferred {
+            record(index, self.fsync(node.ino).await);
         }
         first.map_or(Ok(()), |(_, error)| Err(error))
     }
@@ -98,13 +143,11 @@ impl Filesystem {
     /// Resolve owned ambiguous DELETEs before shutdown/retry. The retained name
     /// binding excludes recreation; only the original inode can complete it.
     pub async fn reconcile_pending_deletes(&self) -> Result<()> {
-        let pending: Vec<_> = {
-            let ns = self.lock_namespace();
-            ns.pending_deletes
-                .iter()
-                .map(|(key, ino)| (key.clone(), ns.get(*ino)))
-                .collect()
-        };
+        let pending = pending_deletes(&self.lock_namespace());
+        self.retry_deletes(pending).await
+    }
+
+    async fn retry_deletes(&self, pending: PendingDeletes) -> Result<()> {
         let mut first = Ok(());
         for (key, node) in pending {
             let result = match node {

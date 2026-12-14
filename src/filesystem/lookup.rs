@@ -2,14 +2,23 @@ use super::*;
 use tokio::sync::watch;
 
 type FlightKey = (u64, u64, Arc<str>);
+type FlightSender = watch::Sender<Option<ColdResult>>;
+
+#[derive(Clone, Copy)]
+enum ColdResult {
+    Missing,
+    Found(u64, Instant),
+}
 
 /// Entries exist only for the lifetime of a cold request. No retained results.
 #[derive(Default)]
-pub(super) struct Flights(Mutex<BTreeMap<FlightKey, watch::Sender<()>>>);
+pub(super) struct Flights(Mutex<BTreeMap<FlightKey, FlightSender>>);
 
 struct Owner<'a> {
     flights: &'a Flights,
     key: FlightKey,
+    outcome: Option<ColdResult>,
+    _charge: crate::metadata_budget::MetadataCharge,
 }
 
 impl Flights {
@@ -18,21 +27,38 @@ impl Flights {
         parent: u64,
         epoch: u64,
         name: &str,
-    ) -> std::result::Result<Owner<'_>, watch::Receiver<()>> {
+        metadata: &crate::metadata_budget::MetadataBudget,
+    ) -> std::result::Result<Option<Owner<'_>>, watch::Receiver<Option<ColdResult>>> {
         let key = (parent, epoch, Arc::from(name));
         let mut flights = self.0.lock().unwrap();
         if let Some(active) = flights.get(&key) {
             return Err(active.subscribe());
         }
-        flights.insert(key.clone(), watch::channel(()).0);
-        Ok(Owner { flights: self, key })
+        let Ok(charge) = metadata.charge_with(|| {
+            name.len() + size_of::<(FlightKey, FlightSender)>() + crate::metadata_budget::LINKS
+        }) else {
+            // Sharing is optional. Do not retain an unfunded entry or lose a
+            // definitive ENOENT when only the registry would exceed the limit.
+            return Ok(None);
+        };
+        flights.insert(key.clone(), watch::channel(None).0);
+        Ok(Some(Owner {
+            flights: self,
+            key,
+            outcome: None,
+            _charge: charge,
+        }))
     }
 }
 
 impl Drop for Owner<'_> {
     fn drop(&mut self) {
         let sender = self.flights.0.lock().unwrap().remove(&self.key);
-        drop(sender);
+        if let Some(sender) = sender
+            && self.outcome.is_some()
+        {
+            let _ = sender.send(self.outcome);
+        }
     }
 }
 
@@ -155,13 +181,16 @@ impl Filesystem {
             if preload {
                 // Speculation is optional. An absent/failed/standard-metadata
                 // page never replaces the normal authoritative lookup below.
-                let _ =
-                    tokio::time::timeout(self.config.http_timeout, self.preload_directory(parent))
-                        .await;
+                let _ = tokio::time::timeout(
+                    self.config.http_timeout,
+                    self.preload_directory(parent, coalesce),
+                )
+                .await;
             }
         }
-        let (observation, _owner) = loop {
-            let mut wait = {
+        let mut completed = None;
+        let (observation, mut owner) = loop {
+            let (epoch, mut wait) = {
                 let mut ns = self.lock_namespace();
                 self.check_lookup_parent(&ns, parent, name, &key)?;
                 if ns.is_moving(&key) {
@@ -175,7 +204,9 @@ impl Filesystem {
                 }
                 if let Some(node) = ns.named(&key) {
                     let state = node.state.lock().unwrap();
-                    if state.rename_target.is_some()
+                    if matches!(completed, Some((epoch, ColdResult::Found(ino, fetched)))
+                        if epoch == ns.epoch && node.ino == ino && state.fetched == fetched)
+                        || state.rename_target.is_some()
                         || state.data_key.is_some()
                         || state.version > state.durable
                         || state.metadata_known
@@ -186,6 +217,9 @@ impl Filesystem {
                         drop(state);
                         return Ok(node);
                     }
+                } else if matches!(completed, Some((epoch, ColdResult::Missing)) if epoch == ns.epoch)
+                {
+                    return Err(Error::Fs(libc::ENOENT));
                 }
                 if self.config.negative_lookup_cache_size > 0 {
                     let parent = ns.get(parent)?;
@@ -207,14 +241,18 @@ impl Filesystem {
                 if !coalesce || observation.binding.is_some() {
                     break (observation, None);
                 }
-                match self.cold_lookups.enter(parent, ns.epoch, name) {
-                    Ok(owner) => break (observation, Some(owner)),
-                    Err(waiter) => waiter,
+                match self
+                    .cold_lookups
+                    .enter(parent, ns.epoch, name, &self.metadata)
+                {
+                    Ok(owner) => break (observation, owner),
+                    Err(waiter) => (ns.epoch, waiter),
                 }
             };
-            // Publication, cancellation and errors all drop the sender. Recheck
-            // the binding and TTL instead of handing out an unvalidated inode.
+            // Only already subscribed callers see the result. Revalidate the
+            // epoch and binding; cancellation/errors publish no observation.
             let _ = wait.changed().await;
+            completed = wait.borrow().map(|result| (epoch, result));
         };
         let started = observation.started;
         let (directory, head) = match self.store.head(&key).await {
@@ -233,11 +271,11 @@ impl Filesystem {
                     (true, Some(head))
                 } else {
                     if self.config.no_implicit_dir {
-                        return Err(self.missing(&observation)?);
+                        return Err(self.missing(&observation, owner.as_mut())?);
                     }
                     let page = self.store.list(&format!("{key}/"), Some("/"), None).await?;
                     if page.objects.is_empty() && page.common_prefixes.is_empty() {
-                        return Err(self.missing(&observation)?);
+                        return Err(self.missing(&observation, owner.as_mut())?);
                     }
                     (true, None)
                 }
@@ -269,12 +307,16 @@ impl Filesystem {
             drop(state);
             return Ok(node);
         }
-        ns.try_install(&key, |ino| {
+        let node = ns.try_install(&key, |ino| {
             let node =
                 Inode::new_admitted(ino, key.clone(), directory, head, &self.config, charge)?;
             node.state.lock().unwrap().fetched = started;
             Ok(node)
-        })
+        })?;
+        if let Some(owner) = owner.as_mut() {
+            owner.outcome = Some(ColdResult::Found(node.ino, started));
+        }
+        Ok(node)
     }
 
     fn cached_directory_absence(&self, ns: &Namespace, parent: u64, key: &str) -> bool {
@@ -316,9 +358,15 @@ impl Filesystem {
             })
     }
 
-    async fn preload_directory(&self, parent: u64) -> Result<()> {
+    async fn preload_directory(&self, parent: u64, wait: bool) -> Result<()> {
         let node = self.node(parent)?;
-        let _gate = node.preload.lock().await;
+        let _gate = if wait {
+            node.preload.lock().await
+        } else if let Ok(gate) = node.preload.try_lock() {
+            gate
+        } else {
+            return Ok(());
+        };
         let Some((prefix, epoch)) = self.preload_snapshot(&node)? else {
             return Ok(());
         };
@@ -451,7 +499,11 @@ impl Filesystem {
         Ok(object.metadata.is_some() && object.etag.as_ref().is_some_and(|etag| !etag.is_empty()))
     }
 
-    fn missing(&self, observation: &LookupObservation<'_>) -> Result<Error> {
+    fn missing(
+        &self,
+        observation: &LookupObservation<'_>,
+        owner: Option<&mut Owner<'_>>,
+    ) -> Result<Error> {
         let LookupObservation {
             parent,
             name,
@@ -502,6 +554,9 @@ impl Filesystem {
                 state.negative_lookups.insert(name.into(), started);
                 state.settle_metadata();
             }
+        }
+        if let Some(owner) = owner {
+            owner.outcome = Some(ColdResult::Missing);
         }
         Ok(Error::Fs(libc::ENOENT))
     }

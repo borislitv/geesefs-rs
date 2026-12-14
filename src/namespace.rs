@@ -348,6 +348,22 @@ impl Namespace {
         })
     }
 
+    fn pending_overlap(
+        index: &BTreeMap<String, u64>,
+        key: &str,
+        prefix: &str,
+        except: Option<u64>,
+    ) -> bool {
+        Self::ancestors(key).any(|name| index.get(name).is_some_and(|ino| Some(*ino) != except))
+            || index
+                .range::<str, _>((
+                    std::ops::Bound::Included(prefix),
+                    std::ops::Bound::Unbounded,
+                ))
+                .take_while(|(name, _)| name.starts_with(prefix))
+                .any(|(_, ino)| Some(*ino) != except)
+    }
+
     pub fn install(&mut self, key: &str, make: impl FnOnce(u64) -> Inode) -> Result<Arc<Inode>> {
         self.try_install_reclaiming(key, |ino| Ok(make(ino)))
     }
@@ -553,23 +569,16 @@ impl<'a> MoveLease<'a> {
     ) -> Result<Self> {
         let mut ns = namespace.lock().unwrap();
         if keys.iter().any(|key| {
+            let prefix = format!("{key}/");
             ns.is_moving(key)
                 || delete_owner.is_some()
-                    && ns.pending_moves.keys().any(|other| {
-                        key == other
-                            || key.starts_with(&format!("{other}/"))
-                            || other.starts_with(&format!("{key}/"))
-                    })
-                || ns.pending_deletes.iter().any(|(other, ino)| {
-                    Some(*ino) != delete_owner
-                        && (key == other
-                            || key.starts_with(&format!("{other}/"))
-                            || other.starts_with(&format!("{key}/")))
-                })
+                    && Namespace::pending_overlap(&ns.pending_moves, key, &prefix, None)
+                || Namespace::pending_overlap(&ns.pending_deletes, key, &prefix, delete_owner)
                 || ns
                     .moving
-                    .iter()
-                    .any(|other| other.starts_with(&format!("{key}/")))
+                    .range(prefix.clone()..)
+                    .next()
+                    .is_some_and(|other| other.starts_with(&prefix))
         }) {
             return Err(Error::Fs(libc::EBUSY));
         }
@@ -610,8 +619,12 @@ impl Drop for MoveLease<'_> {
     }
 }
 
+pub(crate) fn valid_component(name: &str) -> bool {
+    !name.is_empty() && !matches!(name, "." | "..") && !name.contains(['/', '\0'])
+}
+
 pub fn child(parent: &str, name: &str) -> Result<String> {
-    if name.is_empty() || matches!(name, "." | "..") || name.contains('/') || name.contains('\0') {
+    if !valid_component(name) {
         return Err(Error::Fs(libc::EINVAL));
     }
     Ok(if parent.is_empty() {

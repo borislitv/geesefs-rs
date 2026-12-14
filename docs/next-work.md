@@ -74,8 +74,9 @@ a separately recorded phase after the frozen workload; preserve inventory and
 verify recovery/independent bytes. Streaming zstd is an inspection topic, not an
 enabled codec or accepted memory/performance improvement.
 
-Resolve the strict `native_flat_directory_retires_kernel_owners_before_the_next_backend_page`
-progress gate before claiming complete traversal at the configured count bound.
+Recheck `native_flat_directory_retires_kernel_owners_before_the_next_backend_page`
+on the target kernel before claiming complete traversal at the configured bound.
+Measure the extra LOOKUP/HEAD work when a client stats evicted names after listing.
 Active-page ownership, exhausted-remainder cursor progress and independent handle
 admission have isolated regression controls, but detached invalidation does not
 guarantee that real kernel `FORGET` keeps pace. Preserve successful-partial-output,

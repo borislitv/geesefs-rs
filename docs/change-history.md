@@ -25,6 +25,11 @@ After a burst the empty tombstone table releases its peak allocation. S3
 extensions now use native trust roots like the SDK. Known objects require
 `Store::delete_if_match` for unlink; the default refuses an unsafe fallback.
 
+Under flat-directory pressure, a single notification worker could fall behind
+kernel lookups. Bound parallel invalidations and shorten pressure frames; use
+Moka LRU for directory pages so already consumed hot pages do not force the next
+kernel frame to repeat LIST. Keep real FORGET ownership and original TTLs.
+
 ## v0.1.23: keep validated L2 reads available during slow population
 
 A background spill waits for Foyer's flush and reclaim work across the store.

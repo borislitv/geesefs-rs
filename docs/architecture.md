@@ -71,8 +71,10 @@ A zero/nonzero identity counter requests bounded, detached `inval_entry` batches
 near count pressure. The finite scan excludes active, open, dirty and moving
 owners; names survive notification without retaining inode pins. Application locks
 are released before the potentially blocking notification. Real `FORGET` alone
-releases kernel lookup ownership. This improves the verified nested walk, but
-does not guarantee progress through every over-capacity flat directory.
+releases kernel lookup ownership. Under pressure, short PLUS frames give up to
+eight independently funded notification batches a chance to obtain the parent
+lock between requests. Shutdown joins all batches. A kernel delaying FORGET or
+an independently pinned working set can still exhaust the entry budget.
 
 Clean current attributes and their committed baseline share `CachedMetadata`, an
 immutable sorted slice. Writers prepare a separately admitted copy-on-write

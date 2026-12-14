@@ -176,7 +176,11 @@ than deleting kernel-owned inodes, changing the entry limit or introducing a FUS
 transport. TTL expiration does not itself send `FORGET`. A native directory walk
 can therefore retain kernel lookup references beyond the application's namespace
 capacity even though the files are clean and closed. Reuse the existing Tokio
-blocking notification slot and shutdown join; no dependency or unsafe code is added.
+semaphore and shutdown join. On Linux a single worker can be stuck taking the
+parent lock for each successive name. Allow eight independently charged batches
+to compete for that interval, with two entries per pressure frame. See also
+[fuser #798](https://github.com/cberner/fuser/issues/798) for the separate
+wire-identity limitation. No dependency or unsafe code is added.
 
 Invalidation must not be awaited from the related lookup/readdir request: the
 kernel may hold the parent directory lock until that reply completes. Schedule a

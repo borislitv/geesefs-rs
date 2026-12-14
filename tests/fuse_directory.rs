@@ -631,7 +631,7 @@ fn native_pressure_prefixes_advance_exhausted_pages_without_false_eof() {
 }
 
 #[test]
-#[ignore = "known flat-pressure progress gap; requires an explicitly authorized Linux FUSE fixture"]
+#[ignore = "requires an explicitly authorized Linux FUSE fixture"]
 fn native_flat_directory_retires_kernel_owners_before_the_next_backend_page() {
     let store = MemoryStore::new();
     // More names than the namespace budget, with no external inode owners.
@@ -665,8 +665,10 @@ fn native_flat_directory_retires_kernel_owners_before_the_next_backend_page() {
                 namespace.evictions,
                 namespace.capacity_failures
             );
+            let failures = namespace.capacity_failures;
             drop(namespace);
             assert!(output.status.success(), "{output:?}");
+            assert_eq!(failures, 0);
             assert!(output.stderr.is_empty(), "{output:?}");
             assert_eq!(
                 String::from_utf8(output.stdout)

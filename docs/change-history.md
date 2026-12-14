@@ -5,7 +5,7 @@ and comparative performance remain **UNACCEPTED**. Detailed journals, failures,
 source/binary manifests and pre-cleanup documents stay in ignored evidence;
 measurement pages retain their original tables and source scopes.
 
-## Unreleased: namespace, reader and writer progress
+## v0.1.24: namespace, reader and writer progress
 
 Separate wire and emitted directory order, reject stale absence, and share cold
 lookups. Reject read-only writes before copying, skip multipart expiry on RO and

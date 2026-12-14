@@ -201,6 +201,55 @@ async fn sparse_growth_stops_before_it_strands_already_accepted_bytes() {
 }
 
 #[tokio::test]
+async fn sparse_growth_leaves_room_to_finish_a_committed_multipart_prefix() {
+    use std::sync::atomic::Ordering;
+
+    const STRIDE: usize = 16 * 1024;
+    for unsupported in [false, true] {
+        let store = MemoryStore::new();
+        store
+            .patch_unsupported
+            .store(unsupported, Ordering::Relaxed);
+        let mut config = limited(192 * 1024);
+        config.enable_patch = true;
+        config.prefer_patch_uploads = true;
+        config.enable_perms = false;
+        config.enable_mtime = false;
+        let fs = Filesystem::new(config, store.clone()).unwrap();
+        let file = fs
+            .create(1, "sparse", libc::S_IFREG | 0o600, None, 0)
+            .await
+            .unwrap();
+        let mut accepted = 0;
+        for i in 0..2048 {
+            match fs.write(file.ino, (i * STRIDE) as u64, b"x").await {
+                Ok(1) => accepted += 1,
+                Err(Error::Fs(libc::ENOMEM)) => break,
+                other => panic!("unexpected sparse write: {other:?}"),
+            }
+        }
+        assert!((1024..2048).contains(&accepted));
+        let size = (accepted - 1) * STRIDE + 1;
+        assert_eq!(file.attr().size, size as u64);
+        let sync = fs.fsync(file.ino).await;
+        assert!(
+            sync.is_ok(),
+            "accepted={accepted}, fsync={sync:?}, remote={}, patches={}",
+            store.bytes("sparse").len(),
+            store.patch_calls.load(Ordering::Relaxed)
+        );
+        assert!(store.patch_calls.load(Ordering::Relaxed) > 0);
+        assert_eq!(
+            store.upload_sizes.lock().unwrap().len(),
+            1 + usize::from(unsupported)
+        );
+        let mut expected = vec![0; size];
+        expected.iter_mut().step_by(STRIDE).for_each(|b| *b = b'x');
+        assert!(store.bytes("sparse") == expected);
+    }
+}
+
+#[tokio::test]
 async fn lookahead_does_not_admit_metadata_for_a_discarded_entry() {
     for directory in [false, true] {
         let store = MemoryStore::new();

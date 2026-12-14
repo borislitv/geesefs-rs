@@ -1138,12 +1138,10 @@ impl Filesystem {
         if bytes.len() > MAX_IO {
             return Err(Error::Fs(libc::EINVAL));
         }
-        if offset
+        let end = offset
             .checked_add(bytes.len() as u64)
-            .is_none_or(|end| end > self.config.part_sizes.max_size())
-        {
-            return Err(Error::Fs(libc::EFBIG));
-        }
+            .filter(|&end| end <= self.config.part_sizes.max_size())
+            .ok_or(Error::Fs(libc::EFBIG))?;
         let node = self.node(ino)?;
         if file_type(node.state.lock().unwrap().mode) != FileType::RegularFile {
             return Err(Error::Fs(libc::EINVAL));
@@ -1156,7 +1154,7 @@ impl Filesystem {
             return Err(self.again("write_binding_busy"));
         }
         let _headroom = if self.metadata.enabled() && !bytes.is_empty() {
-            Some(write::write_headroom(&state, &self.config)?)
+            Some(write::write_headroom(&state, &self.config, end)?)
         } else {
             None
         };

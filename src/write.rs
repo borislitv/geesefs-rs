@@ -200,10 +200,12 @@ impl Snapshot {
         Ok(())
     }
     fn bytes_for(remote: Option<&CachedRemote>) -> usize {
-        std::mem::size_of::<Self>()
-            // One transient conditional-read DTO per snapshot, not another
-            // retained metadata map or another charge for the shared baseline.
-            + remote.map_or(0, |remote| size_of::<ObjectHead>() + remote.etag.len())
+        remote.map_or(size_of::<Self>(), |r| Self::with_remote_bytes(r.etag.len()))
+    }
+    fn with_remote_bytes(etag_len: usize) -> usize {
+        // One transient conditional-read DTO per snapshot, not another
+        // retained metadata map or another charge for the shared baseline.
+        size_of::<Self>() + size_of::<ObjectHead>() + etag_len
     }
     fn metadata_bytes(&self) -> usize {
         Self::bytes_for(self.remote.as_ref())
@@ -255,56 +257,88 @@ fn pending_bytes(key: &str, receipt_capacity: usize) -> usize {
     size_of::<PendingUpload>() + key.len() + receipt_capacity
 }
 
+fn single_limit(config: &Config) -> u64 {
+    config.single_part.max(5) * 1024 * 1024
+}
+
+fn bootstrap_prefix(config: &Config, visible: u64, size: u64) -> Option<u64> {
+    // Committing a short prefix must never destroy an uncached source tail.
+    if !config.prefer_patch_uploads || visible != 0 || size <= single_limit(config) {
+        return None;
+    }
+    let prefix = config.part_sizes.range(1)?.end;
+    (size > prefix).then_some(prefix)
+}
+
+fn encoding_after_write(state: &State, config: &Config) -> usize {
+    let mut encoding = state.metadata.encoding_bytes();
+    const U32_DIGITS: usize = u32::MAX.ilog10() as usize + 1;
+    const U64_DIGITS: usize = u64::MAX.ilog10() as usize + 1;
+    // Existing remote objects can lack the attributes added by prepare_metadata.
+    for (enabled, key, digits) in [
+        (config.enable_perms, &config.uid_attr, U32_DIGITS),
+        (config.enable_perms, &config.gid_attr, U32_DIGITS),
+        (
+            config.enable_perms || config.specials_enabled(),
+            &config.mode_attr,
+            U32_DIGITS,
+        ),
+        (
+            config.specials_enabled() && state.rdev != 0,
+            &config.rdev_attr,
+            U32_DIGITS,
+        ),
+        (config.enable_mtime, &config.mtime_attr, U64_DIGITS),
+    ] {
+        if enabled {
+            let old = state
+                .metadata
+                .get(key)
+                .map_or(0, |v| encoded_attribute_bytes(key, v.len()));
+            encoding += encoded_attribute_bytes(key, digits).saturating_sub(old);
+        }
+    }
+    encoding
+}
+
 /// A sparse writer must not consume the last space for its own next serial
 /// snapshot and upload. Hold this allowance only during extent growth. It is
 /// not a permanent reservation against other users of the mount-wide quota.
-pub(crate) fn write_headroom(state: &State, config: &Config) -> Result<MetadataCharge> {
+pub(crate) fn write_headroom(state: &State, config: &Config, end: u64) -> Result<MetadataCharge> {
     state.metadata_budget().charge_with(|| {
-        let snapshot = Snapshot::bytes_for(state.remote.as_ref());
-        let mut encoding = state.metadata.encoding_bytes();
-        const U32_DIGITS: usize = u32::MAX.ilog10() as usize + 1;
-        const U64_DIGITS: usize = u64::MAX.ilog10() as usize + 1;
-        // Existing remote objects can lack the attributes added by prepare_metadata.
-        for (enabled, key, digits) in [
-            (config.enable_perms, &config.uid_attr, U32_DIGITS),
-            (config.enable_perms, &config.gid_attr, U32_DIGITS),
-            (
-                config.enable_perms || config.specials_enabled(),
-                &config.mode_attr,
-                U32_DIGITS,
-            ),
-            (
-                config.specials_enabled() && state.rdev != 0,
-                &config.rdev_attr,
-                U32_DIGITS,
-            ),
-            (config.enable_mtime, &config.mtime_attr, U64_DIGITS),
-        ] {
-            if enabled {
-                let old = state
-                    .metadata
-                    .get(key)
-                    .map_or(0, |v| encoded_attribute_bytes(key, v.len()));
-                encoding += encoded_attribute_bytes(key, digits).saturating_sub(old);
-            }
-        }
+        let encoding = encoding_after_write(state, config);
         // Two shared snapshots, pending receipt, request maps and two ordinary
         // HEAD projections. Larger actual responses still need independent admission.
         let projection = Inode::metadata_estimate("", Some(&ObjectHead::default()))
             + COMMIT_ETAG_SLACK
             + encoded_attribute_bytes(UPLOAD_RECEIPT, RECEIPT_HEX_LEN)
             + encoding;
+        // The committed prefix becomes a baseline for both the append and a
+        // possible full-upload fallback. Their request maps never overlap.
+        let size = state.size.max(end);
+        let bootstrap = bootstrap_prefix(config, state.visible_remote_size, size).is_some();
+        let mut snapshot = Snapshot::bytes_for(state.remote.as_ref());
+        let prefix_owner = if bootstrap {
+            snapshot = snapshot.max(Snapshot::with_remote_bytes(COMMIT_ETAG_SLACK));
+            projection
+        } else {
+            0
+        };
         let key = state.data_key.as_ref().unwrap_or(&state.key);
         let put = upload_plan_bytes(snapshot, encoding, 2 * projection)
             + pending_bytes(key, RECEIPT_HEX_LEN);
-        let patch = if config.enable_patch || config.prefer_patch_uploads {
+        let patch = if bootstrap {
+            patch_plan_bytes(snapshot, encoding, 0) + prefix_owner + COMMIT_ETAG_SLACK
+        } else if config.enable_patch
+            && let Some(remote) = &state.remote
+        {
             patch_plan_bytes(snapshot, encoding, state.extents.len() + 3)
-                + state.remote.as_ref().map_or(0, CachedRemote::bytes)
+                + remote.bytes()
                 + COMMIT_ETAG_SLACK
         } else {
             0
         };
-        2 * snapshot + put.max(patch)
+        prefix_owner + 2 * snapshot + put.max(patch)
     })
 }
 
@@ -496,15 +530,7 @@ pub(crate) async fn flush_locked_before(
     {
         return retire(node, &snapshot, head);
     }
-    let single_limit = config.single_part.max(5) * 1024 * 1024;
-    let prefix = config.part_sizes.range(1).map_or(0, |range| range.end);
-    // Bootstrap only new/fully truncated uploads: committing a short prefix of
-    // an existing object would destroy an uncached source tail before copying it.
-    let mut bootstrap = config.prefer_patch_uploads
-        && snapshot.visible == 0
-        && prefix > 0
-        && snapshot.size > prefix
-        && snapshot.size > single_limit;
+    let mut prefix = bootstrap_prefix(config, snapshot.visible, snapshot.size);
     loop {
         // Keep request-map copies charged until the operation completes or is
         // cancelled. The durable receipt has its own, longer-lived owner.
@@ -513,7 +539,7 @@ pub(crate) async fn flush_locked_before(
         let plan =
             |projections| upload_plan_bytes(snapshot.metadata_bytes(), encoding, projections);
         let mut request_metadata = budget.charge_with(|| plan(0))?;
-        let upload_size = if bootstrap { prefix } else { snapshot.size };
+        let upload_size = prefix.unwrap_or(snapshot.size);
         let mut random = [0u8; RECEIPT_BYTES];
         getrandom::fill(&mut random).map_err(|_| Error::Fs(libc::EIO))?;
         let receipt = random
@@ -549,7 +575,7 @@ pub(crate) async fn flush_locked_before(
             metadata,
             progress_credit: std::sync::Mutex::new(progress_credit),
         });
-        let committed = if !bootstrap && upload_size <= single_limit {
+        let committed = if prefix.is_none() && upload_size <= single_limit(config) {
             let _part =
                 tokio::time::timeout(config.http_timeout, admission.parts.clone().acquire_owned())
                     .await
@@ -558,15 +584,13 @@ pub(crate) async fn flush_locked_before(
             let body = crate::upload_body::stream(store, &snapshot, 0, snapshot.size, lane)?;
             will_mutate(&mut before)?;
             node.state.lock().unwrap().writer_mut()?.pending_upload = Some(pending.clone());
-            store
-                .put(&snapshot.key, body, expected.metadata.clone())
-                .await?
+            store.put(&snapshot.key, body, expected.metadata).await?
         } else {
             // Fund the shared part owner before creating an upload on S3.
             let part_snapshot = Arc::new(snapshot.try_clone()?);
             will_mutate(&mut before)?;
             let upload = store
-                .begin_upload(&snapshot.key, expected.metadata.clone(), snapshot.size)
+                .begin_upload(&snapshot.key, expected.metadata, snapshot.size)
                 .await?;
             let mut guard = UploadGuard {
                 store: store.clone(),
@@ -709,37 +733,39 @@ pub(crate) async fn flush_locked_before(
         };
         // A successful commit already supplies its exact generation. Preserve it
         // before a fallible verification HEAD, without retiring dirty ownership.
-        let remote = CachedRemote::from_admitted(
+        let committed = CachedRemote::from_admitted(
             ObjectHead {
                 size: upload_size,
-                etag: committed.clone(),
+                etag: committed,
                 ..Default::default()
             },
             pending.metadata.clone(),
             &mut pending.progress_credit.lock().unwrap(),
         )?;
-        progress_version(node, snapshot.version, remote.clone());
+        progress_version(node, snapshot.version, committed.clone());
         if let Some(writer) = node.state.lock().unwrap().writer.as_deref_mut() {
             writer.pending_upload = None;
         }
         let head = store.head(&snapshot.key).await?;
-        if head.size != upload_size || head.etag != committed {
+        if head.size != upload_size || head.etag != committed.etag {
             return Err(Error::InvalidResponse(
                 "committed object size/generation differs from snapshot".into(),
             ));
         }
         let remote = project_head(
             head,
-            Some(&remote),
+            Some(&committed),
             &pending.metadata,
             &mut pending.progress_credit.lock().unwrap(),
         )?;
-        if !bootstrap {
+        if prefix.is_none() {
             return retire(node, &snapshot, remote);
         }
         progress_version(node, snapshot.version, remote.clone());
         snapshot.visible = remote.size;
         snapshot.set_remote(remote, &mut pending.progress_credit.lock().unwrap())?;
+        // The verified prefix no longer needs its receipt or request maps.
+        drop((pending, committed, request_metadata));
         if let Some(head) = patch_snapshot(
             store,
             node,
@@ -754,7 +780,7 @@ pub(crate) async fn flush_locked_before(
             return retire(node, &snapshot, head);
         }
         // An explicit unsupported response permits a bounded full-upload fallback.
-        bootstrap = false;
+        prefix = None;
     }
 }
 
@@ -805,7 +831,7 @@ fn patchable(snapshot: &Snapshot, config: &Config) -> bool {
         remote.size > 0
             && snapshot.visible >= remote.size
             && snapshot.size >= remote.size
-            && (snapshot.size <= config.single_part.max(5) * 1024 * 1024
+            && (snapshot.size <= single_limit(config)
                 || remote.etag.trim_matches('"').contains('-'))
     })
 }
@@ -979,17 +1005,23 @@ async fn patch_snapshot(
     skip_before: u64,
     before: &mut Option<&mut BeforeMutation<'_>>,
 ) -> Result<Option<CachedRemote>> {
+    let remote_size = snapshot.remote.as_ref().expect("PATCH eligibility").size;
+    // After committing a multipart prefix only the single growing tail remains.
+    let extents = if skip_before < remote_size {
+        snapshot.extents.len()
+    } else {
+        0
+    };
     let mut patch_metadata = snapshot.metadata_charge.budget().charge_with(|| {
         patch_plan_bytes(
             snapshot.metadata_bytes(),
             snapshot.metadata.encoding_bytes(),
-            snapshot.extents.len(),
+            extents,
         )
     })?;
-    let remote = snapshot.remote.as_ref().expect("PATCH eligibility").clone();
     // Dirty extents and a growing zero tail are the only requested mutations.
     // Keep each request within a fixed payload lane; never materialize an object.
-    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(snapshot.extents.len() + 1);
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(extents + 1);
     let mut append = |start, end| {
         if let Some(last) = merged.last_mut().filter(|last| start <= last.1) {
             last.1 = last.1.max(end);
@@ -1002,13 +1034,13 @@ async fn patch_snapshot(
     let keys = intersecting_keys(
         &snapshot.extents,
         skip_before,
-        snapshot.size.min(remote.size),
+        snapshot.size.min(remote_size),
     );
     for (&start, e) in snapshot.extents.range(keys) {
         append(start.max(skip_before), e.end);
     }
-    if snapshot.size > remote.size {
-        append(remote.size, snapshot.size);
+    if snapshot.size > remote_size {
+        append(remote_size, snapshot.size);
     }
     for (start, end) in merged {
         let mut offset = start;
@@ -1033,7 +1065,7 @@ async fn patch_snapshot(
             let mut generation_credit = snapshot
                 .metadata_charge
                 .budget()
-                .charge_with(|| remote.bytes() + 1024)?;
+                .charge_with(|| remote.bytes() + COMMIT_ETAG_SLACK)?;
             let current = remote.clone();
             let result = async {
                 let body =

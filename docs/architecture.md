@@ -140,9 +140,12 @@ Read, commit and retry snapshots pay for the snapshot and conditional-read
 descriptor, not the inode's truncate history or negative lookups. With an explicit
 metadata quota a nonempty WRITE temporarily checks space for a serial upload
 alongside the extent edit, including generated attributes, a receipt and ordinary
-HEAD projections. Rejecting that edit early keeps an isolated sparse file readable
-and flushable. This is not a permanent per-file reservation: competing owners,
-larger responses and later metadata changes can still cause ENOMEM at fsync.
+HEAD projections. A multipart bootstrap also budgets for the new baseline and
+the larger of append and full-upload fallback. Once the prefix is verified,
+release the request credit and plan the growing tail as one interval. Rejecting
+an edit early keeps an isolated sparse file readable and flushable. This is not
+a permanent per-file reservation: competing owners, larger responses and later
+metadata changes can still cause ENOMEM at fsync.
 
 Unlink checks any outstanding upload receipt under the flush gate. A local create
 or implicit directory without a backing needs no backend DELETE. Unlink of a

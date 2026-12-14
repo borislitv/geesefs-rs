@@ -34,7 +34,8 @@ in-flight page key and revalidate each remainder on wake-up.
 
 Under an explicit metadata limit, disjoint writes could exhaust even the space
 needed to read or flush that file. Check serial upload headroom before accepting
-the write. Charge snapshots by their own retained fields instead of inode size.
+the write, including the transition from a committed prefix to PATCH or full
+upload. Charge snapshots by their own retained fields instead of inode size.
 
 ## v0.1.23: keep validated L2 reads available during slow population
 

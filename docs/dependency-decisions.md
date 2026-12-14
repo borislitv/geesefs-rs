@@ -110,7 +110,7 @@ registry, storage scans, per-object accounting maps or engine/fork changes.
 
 Sources: [Foyer registry hook](https://docs.rs/foyer/0.22.6/foyer/struct.HybridCacheBuilder.html#method.with_metrics_registry),
 [mixtrics registry API](https://docs.rs/mixtrics/0.2.6/mixtrics/metrics/trait.RegistryOps.html),
-[pinned region manager](https://github.com/borislitv/foyer/blob/d60dd0462c1de1e0853590791371208b659c90bf/foyer-storage/src/engine/block/manager.rs).
+[published region manager](https://github.com/foyer-rs/foyer/blob/dd46245c45071d1036331e4e2c48e15386017b96/foyer-storage/src/engine/block/manager.rs).
 The result measures reserved data-region capacity, including unused tails and
 obsolete records, not useful payload bytes or distinct S3 objects.
 

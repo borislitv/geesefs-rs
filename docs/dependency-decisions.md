@@ -1,11 +1,37 @@
 # Dependency decisions
 
 Use public maintained crates and supported APIs before custom infrastructure.
-Cargo.lock pins exact public registry packages, including unmodified Foyer.
-No internal code is copied,
-translated, vendored or linked. This package forbids unsafe code in every target.
+Cargo.lock pins exact public registry packages and one official Foyer Git revision.
+No internal code is copied, translated, vendored or linked. This package forbids
+unsafe code in every target.
 License declarations are checked; the complete binary-distribution notice audit
 remains outstanding. See LICENSE and NOTICE for source attribution.
+
+## Upstream Foyer recovery — 2026-12-15
+
+Pin both `foyer` and test dependency `foyer-storage` to official `main` at
+[`66753449513d2292e702f0ad66dea2b173a52702`](https://github.com/foyer-rs/foyer/tree/66753449513d2292e702f0ad66dea2b173a52702)
+(Apache-2.0, Rust 1.100.0). The manifests still say 0.22.6, but the
+[published tag](https://github.com/foyer-rs/foyer/releases/tag/v0.22.6) predates
+[#1296](https://github.com/foyer-rs/foyer/pull/1296), merged at
+`4e5ca058d3552d963cdc47289094bdd118ea4584`. Use the full source ID in build
+provenance. The locked source audit admits only `foyer`, `foyer-common`,
+`foyer-memory`, `foyer-storage`, `foyer-tokio` and optional `foyer-opendal`
+at that URL, requested revision and resolved commit. OpenDAL is in the lockfile;
+the application uses the block engine. All other dependencies, including
+`foyer-intrusive-collections`, must use crates.io.
+
+The [recovery path](https://github.com/foyer-rs/foyer/blob/66753449513d2292e702f0ad66dea2b173a52702/foyer-storage/src/engine/block/recover.rs)
+orders scan results before installing batches directly into the native index.
+The new shard mapping is internal: it partitions the existing key hashes, not
+the media. Keep `Compression::None`, the default key hasher, 4 KiB blob indexes,
+existing region boundaries, full-key validation and both checksums. The test
+engine now delegates `statistics()` and verifies the block engine's optional
+`device()`; the application keeps using `Store::statistics()`.
+
+**TODO:** return both dependencies to an exact crates.io release containing
+foyer-rs/foyer#1296 after bidirectional reopen, reinsertion and progress checks.
+Remove the Git audit exception in the same change. No fork, path patch or floating branch.
 
 ## Registry and runtime simplification — 2026-12-14
 
@@ -34,7 +60,7 @@ endpoints; an ETag also cannot distinguish identical-content generations.
 Keep the supported fuser 0.18 transport. Foyer Storage 0.22.6 unconditionally
 requires fs4 0.13, and Foyer Memory requires foyer-intrusive-collections 0.10.0-dev.
 Neither fs2 nor the original intrusive-collections satisfies those package contracts.
-Retain the published graph without path, Git or source patches.
+The Foyer source selection above supersedes the earlier registry-only rule.
 
 Use Tokio's existing keyed coordination primitives and owned permits for in-flight
 work. An exact-key cache does not model a partial read interval, a namespace
@@ -229,8 +255,8 @@ Sources: [Go SDK retryer](https://github.com/aws/aws-sdk-go/blob/v1.55.8/aws/cli
 
 ## Standard Foyer payload cache — 2026-11-17
 
-Select published [Foyer 0.22.6](https://docs.rs/foyer/0.22.6/foyer/) (Apache-2.0)
-from crates.io. The operator accepts optional recovery misses and requires the
+The previous selection was [Foyer 0.22.6](https://docs.rs/foyer/0.22.6/foyer/)
+(Apache-2.0) from crates.io. The operator accepts optional recovery misses and requires the
 native sharded HashMap, not the downstream bounded HashMap/BTreeSet. Retain
 buffered FileDevice I/O, exact immutable keys, bounded codecs and reinsertion
 through supported policy hooks. Do not add a replacement engine or shadow index.
@@ -340,7 +366,7 @@ owned flush gate, conditional reads and private-receipt recovery contract.
 
 ### Removal of retained application payload cache — 2026-11-14
 
-Reuse Apache-2.0 Foyer 0.22.6 from crates.io (the 2026-11-17 selection above)
+Reuse unmodified Apache-2.0 Foyer (see the upstream revision above)
 for persistent indexing, region eviction, recovery, record I/O, serialization
 and integrity. Its `FileDeviceBuilder` defaults to buffered I/O, and the selected
 `Store` defaults to Psync; backing-file page cache already participates. Retain

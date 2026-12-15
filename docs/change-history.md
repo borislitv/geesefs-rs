@@ -5,6 +5,15 @@ and comparative performance remain **UNACCEPTED**. Detailed journals, failures,
 source/binary manifests and pre-cleanup documents stay in ignored evidence;
 measurement pages retain their original tables and source scopes.
 
+## v0.1.25: parallel L2 recovery and outgoing LIST attribution
+
+One scanner serialized independent region reads. Use 32 concurrent scans and the
+[upstream batched index](dependency-decisions.md#upstream-foyer-recovery--2026-12-15)
+on the existing media layout. The partition construction cost remains separate.
+Aggregate S3 counters could not identify which namespace operations sent LISTs;
+add [bounded page and attempt counters](metrics.md#list-attribution) at the
+transport hooks, including retries and fallback without double-counting pages.
+
 ## v0.1.24: namespace, reader and writer progress
 
 Separate wire and emitted directory order, reject stale absence, and share cold

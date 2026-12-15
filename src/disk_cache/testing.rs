@@ -2,7 +2,7 @@
 use super::{DiskKey, key::DiskValue};
 use foyer::{
     BlockEngineConfig, Device, Engine, EngineBuildContext, EngineConfig, HybridCacheProperties,
-    Load, PieceRef, StorageFilterResult,
+    Load, PieceRef, Statistics, StorageFilterResult,
 };
 use futures_util::future::BoxFuture;
 use std::sync::{
@@ -99,7 +99,8 @@ impl EngineConfig<DiskKey, DiskValue, HybridCacheProperties> for GateConfig {
             self.gate.before_read().await?;
             let inner: Arc<Native> = Box::new(self.config).build(context).await?;
             *self.gate.engine.lock().unwrap() = Some(Arc::downgrade(&inner));
-            *self.gate.device.lock().unwrap() = Some(Arc::downgrade(inner.device()));
+            let device = inner.device().expect("BlockEngine must own a device");
+            *self.gate.device.lock().unwrap() = Some(Arc::downgrade(device));
             Ok(Arc::new(GateEngine {
                 inner,
                 gate: self.gate,
@@ -115,8 +116,11 @@ struct GateEngine {
 }
 
 impl Engine<DiskKey, DiskValue, HybridCacheProperties> for GateEngine {
-    fn device(&self) -> &Arc<dyn Device> {
+    fn device(&self) -> Option<&Arc<dyn Device>> {
         self.inner.device()
+    }
+    fn statistics(&self) -> &Arc<Statistics> {
+        self.inner.statistics()
     }
     fn filter(&self, hash: u64, size: usize) -> StorageFilterResult {
         self.inner.filter(hash, size)

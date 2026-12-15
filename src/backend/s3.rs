@@ -21,6 +21,7 @@ use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 
+use super::ListReason;
 use super::cache_scope::{CacheBypass, CacheScope, NamespaceHash, encryption_context};
 use super::extended_list::{ListPage, ListedObject, MAX_PAGE_ENTRIES};
 use crate::{
@@ -1045,15 +1046,31 @@ impl S3 {
         token: Option<&str>,
         after: Option<&str>,
     ) -> Result<super::extended_list::ListPage> {
-        metrics::observe(&self.diagnostics, Stage::S3List, async {
+        self.list_page(ListReason::Other, relative_prefix, delimiter, token, after)
+            .await
+    }
+
+    pub(super) async fn list_page(
+        &self,
+        reason: ListReason,
+        relative_prefix: &str,
+        delimiter: Option<&str>,
+        token: Option<&str>,
+        after: Option<&str>,
+    ) -> Result<ListPage> {
+        let request = metrics::observe(&self.diagnostics, Stage::S3List, async {
             tokio::time::timeout(
                 self.metadata_timeout(),
                 self.list_after_inner(relative_prefix, delimiter, token, after),
             )
             .await
             .map_err(|_| Error::Timeout("LIST presign/retries/response/fallback"))?
-        })
-        .await
+        });
+        if self.diagnostics.enabled() {
+            metrics::list_scope(reason, relative_prefix, token.is_some(), after, request).await
+        } else {
+            request.await
+        }
     }
 
     async fn list_after_inner(

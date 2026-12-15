@@ -5,10 +5,12 @@ Overall status is **UNACCEPTED**. Completed mechanisms belong in
 measurements retain their own source and statistical scope. This page lists
 actionable gaps rather than repeating their execution history.
 
-## TODO: published Foyer only
+## TODO: return Foyer to crates.io
 
-Track released upstream versions for linear FileDevice partition accounting.
-In 0.22.6 both `allocated` and `create_partition` sum the preceding partitions
+Replace the [upstream pin](dependency-decisions.md#upstream-foyer-recovery--2026-12-15)
+and remove the Git source exception once a release with #1296 passes the same
+media and progress checks. Track linear FileDevice partition accounting separately.
+Even in the pinned revision both `allocated` and `create_partition` sum the preceding partitions
 on each iteration of `BlockManager::open`. Measure construction, scan and index
 costs separately on retained and new media before adopting a published fix.
 Keep the current region layout, native index and source fallback. Do not patch

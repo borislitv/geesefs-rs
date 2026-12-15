@@ -1,10 +1,16 @@
-use super::PreparedDiskCache;
+use super::{
+    PreparedDiskCache,
+    funding::{JOBS, RECOVER_CONCURRENCY},
+};
 use crate::{
     budget::Reservation,
     error::{Error, Result},
 };
 use std::sync::{Arc, Mutex};
 use tokio::runtime::Runtime;
+
+// Foyer installs independent index shards on async workers, separate from Psync.
+const ENGINE_WORKERS: usize = 4;
 
 /// Shared with the adapter so normal close can release the directory after I/O,
 /// while both unwind cleanup and remaining cache handles retain their funding.
@@ -32,8 +38,10 @@ pub(super) struct EngineRuntime {
 impl EngineRuntime {
     pub(super) fn new(device: Arc<dyn foyer::Device>, owners: Arc<EngineOwners>) -> Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .max_blocking_threads(2 * super::funding::JOBS + 2)
+            .worker_threads(ENGINE_WORKERS)
+            // Psync submits one blocking read per active scanner. Recovery
+            // finishes before serving jobs, so the two limits need not add up.
+            .max_blocking_threads(RECOVER_CONCURRENCY.max(2 * JOBS + 2))
             .thread_name("geesefs-l2")
             .enable_all()
             .build()

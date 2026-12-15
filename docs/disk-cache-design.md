@@ -1,7 +1,7 @@
 # Persistent payload cache and active read ownership
 
-The application has no retained clean RAM payload cache. The 2026-11-17 contract
-uses unmodified crates.io Foyer with its native hash index and enabled reinsertion.
+The application has no retained clean RAM payload cache. It uses unmodified
+upstream Foyer with its native hash index and enabled reinsertion.
 This supersedes the former fork and L1 victim-cache design. Full compatibility,
 inventory turnover and performance/production acceptance remain separate gates.
 
@@ -26,7 +26,8 @@ The writer flush reserve is never lent to clean readers.
 
 ## Supported library reuse
 
-The locked Foyer packages are version 0.22.6 from crates.io. Foyer owns persistent
+The [locked Git revision](dependency-decisions.md#upstream-foyer-recovery--2026-12-15)
+includes parallel recovery after the 0.22.6 release. Foyer owns persistent
 record I/O, the sharded HashMap, regions, checksums, recovery and reclamation.
 The adapter uses public `Store::{load,enqueue,wait}` with a bounded copy/job pool,
 region picker and passive memory `Piece` source. Void enqueue is an offer, not an
@@ -34,6 +35,16 @@ admission or publication receipt; `may_contains` is only a hint, including pendi
 Keeper work. No custom index or shadow occupancy map is maintained.
 The selected runtime engine is Psync, not io-uring merely because that crate is
 present in the lockfile.
+
+`BlockEngineConfig::with_recover_concurrency(32)` allows up to 32 simultaneous
+block scans and up to 32 shard-installation tasks per batch. The dedicated Tokio
+runtime has a 32-thread blocking ceiling for Psync and four async workers so
+shard work can run concurrently without keeping 32 async workers alive after
+startup. The phases precede serving; neither changes read or spill admission.
+The native index still uses 64 shards. Scan results are retained until errors
+are aggregated; roughly 32 MiB installation batches and their per-shard copies
+bound temporary installation buffers only, not total recovery or index memory.
+Partition construction still precedes the parallel scan.
 
 Foyer memory `get_or_fetch` coalesces exact keys, starts an independently owned
 producer and exposes the result after producer completion. That contract does

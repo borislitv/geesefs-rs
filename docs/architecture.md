@@ -219,7 +219,7 @@ that older observation. Later HEAD/commit generations still override older data.
 ## Optional persistent payload tier
 
 The three disk-cache flags enable a private, locked local container through the
-released Foyer Store adapter. Proven-new media initially stays Prepared: funding
+upstream Foyer Store adapter. Proven-new media initially stays Prepared: funding
 and directory ownership are reserved, but no engine or payload file is constructed
 until an eligible validated source fill. Existing media starts best-effort recovery
 eagerly; lazy creation must not discard its inventory. Population funds an exact

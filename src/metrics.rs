@@ -2,6 +2,7 @@
 mod allocator;
 mod diagnostics;
 mod disk_cache;
+mod list;
 mod server;
 
 pub use allocator::allocation_stats;
@@ -10,6 +11,7 @@ pub(crate) use diagnostics::{
     BackendFailure, NamespaceGuard, Opcode, Stage, Trace, context, error_reason, namespace_lock,
     observe, scope,
 };
+pub(crate) use list::list_scope;
 pub use server::MetricsServer;
 
 use prometheus_client::{

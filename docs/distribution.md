@@ -30,7 +30,7 @@ Do not overwrite an existing evidence directory or treat a source audit as
 verification of a different executable or lockfile.
 
 The earlier 338-package verification applied only to its original graph. On the
-current x86_64 Linux lockfile the all-feature check retained 369 dependency
+previous x86_64 Linux lockfile the all-feature check retained 369 dependency
 packages. Ten selected native/embedded notices matched the registry sources
 byte-for-byte; the HTML included `stats_alloc 0.1.10` and no checkout paths.
 This verifies the packaging inputs, not a released binary or another target.

@@ -112,7 +112,16 @@ impl Filesystem {
         }
         let mut token = None;
         loop {
-            let page = self.store.list(prefix, Some("/"), token.as_deref()).await?;
+            let page = self
+                .store
+                .list_page(
+                    ListReason::DirectoryEmpty,
+                    prefix,
+                    Some("/"),
+                    token.as_deref(),
+                    None,
+                )
+                .await?;
             let keys = page
                 .objects
                 .iter()
@@ -397,7 +406,8 @@ impl Filesystem {
             let fetched = Instant::now();
             let page = self
                 .store
-                .list_after(
+                .list_page(
+                    ListReason::FlatSubtree,
                     "",
                     None,
                     None,
@@ -544,7 +554,13 @@ impl Filesystem {
         'pages: loop {
             let page = self
                 .store
-                .list_after(prefix, Some("/"), token.as_deref(), start_after.as_deref())
+                .list_page(
+                    ListReason::DelimiterPage,
+                    prefix,
+                    Some("/"),
+                    token.as_deref(),
+                    start_after.as_deref(),
+                )
                 .await?;
             let (page_last, next_token) =
                 self.select_directory_page(prefix, after, limit, page, fetched, selected)?;
@@ -588,7 +604,17 @@ impl Filesystem {
                             continue;
                         }
                         let directory = format!("{prefix}{name}/");
-                        let page = match self.store.list(&directory, Some("/"), None).await {
+                        let page = match self
+                            .store
+                            .list_page(
+                                ListReason::AmbiguousPrefixProbe,
+                                &directory,
+                                Some("/"),
+                                None,
+                                None,
+                            )
+                            .await
+                        {
                             // A policy may allow a listing only at the parent
                             // prefix. Continue its cursor, never infer absence.
                             Err(Error::Backend { code, .. }) if code == "AccessDenied" => {

@@ -1,6 +1,6 @@
 use super::{
     DiskKey, Funding,
-    funding::{JOBS, POOL},
+    funding::{JOBS, POOL, RECOVER_CONCURRENCY},
     key::DiskValue,
     policy::Recent,
     runtime::{EngineOwners, EngineRuntime},
@@ -916,7 +916,7 @@ impl DiskCache {
             .with_block_size(funding.region_bytes)
             .with_buffer_pool_size(POOL)
             .with_submit_queue_size_threshold(POOL)
-            .with_recover_concurrency(1)
+            .with_recover_concurrency(RECOVER_CONCURRENCY)
             .with_flushers(1)
             .with_reclaimers(1)
             .with_clean_block_threshold((funding.capacity / funding.region_bytes / 20).max(1))

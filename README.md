@@ -17,12 +17,15 @@ accepted; immediate external-create visibility beyond Go is not an extra gate.
 
 ## Development
 
-Use Rust 1.96.0+ with rustfmt/clippy and Python 3.12+ with
-`requirements-fixture.txt`. Dependencies are public crates; this package forbids
-unsafe code. Builds, mounted tests and benchmarks use isolated disposable fixtures.
+Use Rust 1.100.0+ with rustfmt/clippy and Python 3.12+ with
+`requirements-fixture.txt`. The [pinned upstream Foyer revision](docs/dependency-decisions.md#upstream-foyer-recovery--2026-12-15)
+requires Rust 1.100.0 and GitHub access for the first fetch. Other dependencies
+come from crates.io. This package forbids unsafe code. Builds, mounted tests and
+benchmarks use isolated disposable fixtures.
 
 ```bash
 cargo fmt --all -- --check
+python3 scripts/audit_public_sources.py
 cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked --all-targets --all-features
 python3 -m unittest discover -s bench -p 'test_*.py'
@@ -36,15 +39,16 @@ See [architecture](docs/architecture.md) for delivered mechanisms and
 ## CI-built Linux snapshots
 
 After the checks pass, GitHub Actions builds the Linux amd64 executable with
-Rust 1.96.0 and the system allocator on Ubuntu 26.04. Push runs publish
+Rust 1.100.0 and the system allocator on Ubuntu 26.04. Push runs publish
 a prerelease named `build-<full-source-commit>` in
 [GitHub Releases](https://github.com/borislitv/geesefs-rs/releases).
 Pull-request runs only upload a one-day Actions artifact. Standard runners are
 used; no larger runner or persistent build cache is required.
 
 Each snapshot contains `geesefs-rs-linux-amd64`, `SHA256SUMS` and `BUILD-INFO.json`
-with the source commit, toolchain, target, allocator and Actions run URL. Pin the
-exact commit tag and independently recorded binary SHA256 in deployment tooling;
+with the source commit, lockfile SHA256, Foyer source, toolchain, target,
+allocator and Actions run URL. Pin the exact commit tag and independently
+recorded binary SHA256 in deployment tooling;
 do not follow `latest`. Existing releases are verified, never overwritten:
 repeated builds must match the binary and source/toolchain provenance, while the
 original run URL and its checksums remain attached to the published release.

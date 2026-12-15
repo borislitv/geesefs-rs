@@ -10,7 +10,7 @@ use std::{
 };
 
 use crate::{
-    backend::{Store, s3::ObjectHead},
+    backend::{ListReason, Store, s3::ObjectHead},
     budget::{Block, Budget},
     config::{Config, PayloadBudgets},
     error::{Error, Result},
@@ -832,7 +832,7 @@ impl Filesystem {
             // An implicit directory may acquire a marker with authoritative metadata.
             // Skip its HEAD only when directory objects are explicitly disabled.
             let fetched = if list_only {
-                let page = self.store.list(&format!("{key}/"), Some("/"), None).await;
+                let page = self.implicit_directory_probe(&key).await;
                 match page {
                     Ok(page) if !page.objects.is_empty() || !page.common_prefixes.is_empty() => {
                         Ok(None)
@@ -854,7 +854,7 @@ impl Filesystem {
                     Err(error)
                         if directory && not_found(&error) && !self.config.no_implicit_dir =>
                     {
-                        match self.store.list(&format!("{key}/"), Some("/"), None).await {
+                        match self.implicit_directory_probe(&key).await {
                             Ok(page)
                                 if !page.objects.is_empty() || !page.common_prefixes.is_empty() =>
                             {
@@ -1579,7 +1579,10 @@ impl Filesystem {
             };
             let mut last_drained = None;
             loop {
-                let page = self.store.list(&prefix, None, None).await?;
+                let page = self
+                    .store
+                    .list_page(ListReason::Rename, &prefix, None, None, None)
+                    .await?;
                 if page.objects.is_empty() {
                     break;
                 }

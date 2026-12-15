@@ -37,6 +37,21 @@ impl<'a> LookupObservation<'a> {
 }
 
 impl Filesystem {
+    pub(super) async fn implicit_directory_probe(
+        &self,
+        key: &str,
+    ) -> Result<crate::backend::extended_list::ListPage> {
+        self.store
+            .list_page(
+                ListReason::ImplicitDirectoryProbe,
+                &format!("{key}/"),
+                Some("/"),
+                None,
+                None,
+            )
+            .await
+    }
+
     fn check_lookup_parent(
         &self,
         ns: &Namespace,
@@ -210,7 +225,7 @@ impl Filesystem {
                     if self.config.no_implicit_dir {
                         return Err(self.missing(&observation, owner.as_mut())?);
                     }
-                    let page = self.store.list(&format!("{key}/"), Some("/"), None).await?;
+                    let page = self.implicit_directory_probe(&key).await?;
                     if page.objects.is_empty() && page.common_prefixes.is_empty() {
                         return Err(self.missing(&observation, owner.as_mut())?);
                     }
@@ -308,7 +323,16 @@ impl Filesystem {
             return Ok(());
         };
         let fetched = std::time::Instant::now();
-        let page = self.store.list(&prefix, Some("/"), None).await;
+        let page = self
+            .store
+            .list_page(
+                ListReason::LookupParentPreload,
+                &prefix,
+                Some("/"),
+                None,
+                None,
+            )
+            .await;
         {
             let mut ns = self.lock_namespace();
             if ns.epoch != epoch {

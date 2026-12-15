@@ -534,6 +534,10 @@ fn nominal_index_reservation_scales_with_capacity_without_a_hidden_slot_ceiling(
     assert!(Funding::derive(2_199_023_255_552, 1024 * MIB).is_err());
 }
 
+// The v0.1.24 allowance plus 24 additional 4 KiB scanner pages.
+#[cfg(target_pointer_width = "64")]
+const LARGE_CACHE_FUNDING: usize = 4_431_951_488;
+
 #[test]
 #[cfg(target_pointer_width = "64")]
 fn large_cache_funding_owns_more_than_one_semaphore_request_without_allocating_media() {
@@ -544,7 +548,7 @@ fn large_cache_funding_owns_more_than_one_semaphore_request_without_allocating_m
     let funded = prepared
         .fund(&resources)
         .expect("the data lane funds the complete 1.5-TB index");
-    assert_eq!(resources.used(), 4_431_853_184);
+    assert_eq!(resources.used(), LARGE_CACHE_FUNDING);
     assert_eq!(status.state(), State::Prepared);
     assert!(!dir.path().join("payload-upstream-v1.cache").exists());
     funded.close();
@@ -581,7 +585,7 @@ fn large_cache_funding_rolls_back_partial_admission_when_other_owners_exhaust_th
         .unwrap()
         .fund(&resources)
         .unwrap();
-    assert_eq!(resources.used(), 4_431_853_184);
+    assert_eq!(resources.used(), LARGE_CACHE_FUNDING);
     funded.close();
     assert_eq!(resources.used(), 0);
 }

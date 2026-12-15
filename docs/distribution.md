@@ -1,7 +1,6 @@
 # Dependency notices for a binary distribution
 
-The operator authorized the next release and existing withdrawn-reader update on
-2026-11-13; see the [current scope](project-brief.md#current-operator-scope--2026-11-13).
+For historical release scope see the [2026-11-13 brief](project-brief.md#previous-operator-scope--2026-11-13).
 A successful notice scan does not establish filesystem compatibility or close
 unresolved functional gaps. The current notice policy targets
 `x86_64-unknown-linux-gnu`; review and regenerate for another target.
@@ -30,18 +29,16 @@ The HTML template exports only package names, versions and license text.
 Do not overwrite an existing evidence directory or treat a source audit as
 verification of a different executable or lockfile.
 
-The locked x86_64 Linux verification generates the HTML and retains 338 dependency
-packages. Fifteen selected native/embedded notice files below match their upstream
-crate-source SHA256 values byte-for-byte; the HTML contains no private checkout or
-registry paths. The default release executable and compiled-source/build hashes
-are retained with that bundle. This verifies this packaging input, not another
-target, changed dependency graph or filesystem acceptance.
+The earlier 338-package verification applied only to its original graph. On the
+previous x86_64 Linux lockfile the all-feature check retained 369 dependency
+packages. Ten selected native/embedded notices matched the registry sources
+byte-for-byte; the HTML included `stats_alloc 0.1.10` and no checkout paths.
+This verifies the packaging inputs, not a released binary or another target.
 
 ## Native and embedded notice review
 
 | Locked component | Notices retained in its source package |
 | --- | --- |
-| `tikv-jemalloc-sys 0.7.1+5.3.1-0-g81034ce1f1373e37dc865038e1bc8eeecf559ce8` | Wrapper MIT/Apache-2.0 files and `jemalloc/COPYING` (BSD-2-Clause; Jason Evans, Mozilla, Facebook). |
 | `aws-lc-rs 1.18.2`, `aws-lc-sys 0.46.0` | Root and bundled `aws-lc/LICENSE`, covering AWS-LC/BoringSSL/OpenSSL and embedded arithmetic/entropy code; retain third-party files and file-level notices. Use the applicable permissive alternatives identified there. |
 | `ring 0.16.20` | Full `LICENSE`, including ISC, OpenSSL/SSLeay acknowledgments and the compiled fiat-crypto MIT notice. |
 | `ring 0.17.14` | `LICENSE`, `LICENSE-other-bits`, `LICENSE-BoringSSL`, once_cell MIT/Apache texts and file-level notices. |

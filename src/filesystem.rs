@@ -10,7 +10,7 @@ use std::{
 };
 
 use crate::{
-    backend::{Store, s3::ObjectHead},
+    backend::{ListReason, Store, s3::ObjectHead},
     budget::{Block, Budget},
     config::{Config, PayloadBudgets},
     error::{Error, Result},
@@ -27,6 +27,13 @@ use futures_util::{
     stream::FuturesUnordered,
 };
 use tokio::sync::Semaphore;
+
+mod disk;
+mod flights;
+mod listing;
+mod lookup;
+mod reader;
+mod writer;
 
 pub struct Filesystem {
     pub config: Arc<Config>,
@@ -45,6 +52,7 @@ pub struct Filesystem {
     flushers: Arc<Semaphore>,
     upload_admission: write::UploadAdmission,
     metadata_slots: Arc<Semaphore>,
+    cold_requests: flights::Flights,
     directory_pages: moka::sync::Cache<DirectoryPageKey, Arc<DirectoryPage>>,
     subtree_pages: moka::sync::Cache<(u64, String), Arc<SubtreePage>>,
     preloaded_directories:
@@ -546,492 +554,6 @@ impl Filesystem {
         self.metadata.usage()
     }
 
-    pub fn disk_cache_stats(&self) -> Option<crate::disk_cache::Stats> {
-        self.disk
-            .lock()
-            .unwrap()
-            .cache
-            .as_ref()
-            .map(|cache| cache.stats())
-    }
-
-    /// Validated L2 bytes delivered into the read pipeline, including read-ahead.
-    pub fn disk_cache_read_bytes(&self) -> u64 {
-        self.disk_read_bytes.load(Ordering::Relaxed)
-    }
-
-    /// Configured deduction from the data lane, including during recovery/bypass. Actual
-    /// ownership is also visible in the shared data lane's used-byte counter.
-    pub fn disk_cache_funding(&self) -> Option<crate::disk_cache::Funding> {
-        if self.disk_funding_bytes == 0 {
-            return None;
-        }
-        crate::disk_cache::Funding::derive(self.config.disk_cache_max_size?, self.data.limit()).ok()
-    }
-
-    pub fn disk_cache_state(&self) -> Option<crate::disk_cache::State> {
-        let disk = self.disk.lock().unwrap();
-        self.config.disk_cache_dir.as_ref()?;
-        Some(disk.status.as_ref().map_or(
-            if disk.bypass.is_some() {
-                crate::disk_cache::State::Bypass
-            } else {
-                crate::disk_cache::State::Prepared
-            },
-            |status| status.state(),
-        ))
-    }
-
-    pub fn disk_cache_bypass_reason(&self) -> Option<crate::backend::cache_scope::CacheBypass> {
-        self.disk.lock().unwrap().bypass
-    }
-
-    /// Explicit startup step: prepare/lock the directory before backend startup,
-    /// then attach only after the backend has established its persistent scope.
-    /// Recovery is owned independently of caller cancellation; requests fall back
-    /// while it runs, and a concurrent shutdown closes rather than installs it.
-    pub async fn attach_disk_cache(
-        self: &Arc<Self>,
-        prepared: crate::disk_cache::PreparedDiskCache,
-    ) -> Result<()> {
-        let startup = {
-            let mut disk = self.disk.lock().unwrap();
-            if self.config.disk_cache_dir.is_none() || disk.attaching || self.is_closing() {
-                return Err(Error::Config(
-                    "invalid or repeated disk cache attachment".into(),
-                ));
-            }
-            disk.attaching = true;
-            if let Some(reason) = disk.bypass {
-                eprintln!("disk cache bypass: {reason:?}");
-                return Ok(());
-            }
-            let funding = prepared.funding(self.data.limit())?;
-            if funding.required_bytes != self.disk_funding_bytes
-                || Some(funding.capacity as u64) != self.config.disk_cache_max_size
-            {
-                return Err(Error::Config(
-                    "disk cache preparation does not match configuration".into(),
-                ));
-            }
-            disk.status = Some(prepared.status());
-            let funded = prepared.fund(&self.data)?;
-            if !funded.has_inventory() {
-                disk.deferred = Some(funded);
-                return Ok(());
-            }
-            self.start_disk_cache(&mut disk, funded)
-        };
-        startup
-            .await
-            .map_err(|error| Error::Config(error.to_string()))
-    }
-
-    fn start_disk_cache(
-        &self,
-        disk: &mut DiskTier,
-        funded: crate::disk_cache::FundedPreparedDiskCache,
-    ) -> DiskStartup {
-        let owner = self.disk.clone();
-        let deadline = self.config.request_timeout;
-        let diagnostics = self.diagnostics.clone();
-        // Spawn now, not when a waiter polls the shared completion. No victim,
-        // loan or payload backing is retained by this single startup owner.
-        let task = tokio::spawn(async move {
-            let cache = crate::disk_cache::DiskCache::open_funded(funded)
-                .await
-                .map_err(|error| Arc::<str>::from(error.to_string()))?;
-            cache.observe_spills(move |event| {
-                diagnostics.warning("l2_spill_drop", || serde_json::json!({
-                    "reason": event.reason.label(), "drops": event.total,
-                    "active_spill_jobs": event.active_jobs, "copy_owned_bytes": event.copy_bytes,
-                }));
-            });
-            let closing = {
-                let mut disk = owner.lock().unwrap();
-                if disk.closing {
-                    true
-                } else {
-                    disk.cache = Some(cache.clone());
-                    false
-                }
-            };
-            if closing {
-                cache
-                    .close(deadline)
-                    .await
-                    .map_err(|error| Arc::<str>::from(error.to_string()))?;
-            }
-            Ok(())
-        });
-        let startup = async move {
-            task.await
-                .map_err(|error| Arc::<str>::from(error.to_string()))?
-        }
-        .boxed()
-        .shared();
-        disk.startup = Some(startup.clone());
-        startup
-    }
-
-    // Called only after bounded population qualification. A later namespace or
-    // generation change is checked again before any record is submitted.
-    fn start_disk_for_fill(&self) {
-        let mut disk = self.disk.lock().unwrap();
-        if !disk.closing
-            && let Some(funded) = disk.deferred.take()
-        {
-            drop(self.start_disk_cache(&mut disk, funded));
-        }
-    }
-
-    /// Publish admitted records. Call after completing the read/fill future:
-    /// an early source reply does not promise completed population or durability.
-    pub async fn drain_disk_cache(&self, deadline: Duration) -> Result<()> {
-        let startup = self.disk.lock().unwrap().startup.clone();
-        tokio::time::timeout(deadline, async {
-            if let Some(startup) = startup {
-                startup
-                    .await
-                    .map_err(|error| Error::Config(error.to_string()))?;
-            }
-            let cache = self.disk.lock().unwrap().cache.clone();
-            if let Some(cache) = cache {
-                cache.drain(deadline).await?;
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|_| Error::Timeout("L2 drain"))?
-    }
-
-    pub fn disk_read_decisions(&self) -> [u64; 16] {
-        std::array::from_fn(|index| self.disk_decisions[index].load(Ordering::Relaxed))
-    }
-
-    fn disk_eligible(&self, node: &Inode, generation: u64) -> bool {
-        self.check_disk_population(node, generation, &|_| ())
-            .is_ok()
-    }
-
-    fn record_disk_decision(&self, reason: read::DiskDecision) {
-        self.disk_decisions[reason as usize].fetch_add(1, Ordering::Relaxed);
-        if let Some(trace) = metrics::context() {
-            trace.debug(
-                "l2_read_eligibility",
-                || serde_json::json!({"reason": reason.label()}),
-            );
-        }
-    }
-
-    async fn disk_read_window(
-        &self,
-        node: Arc<Inode>,
-        generation: u64,
-        snapshot: Arc<write::Snapshot>,
-        charge: &mut crate::budget::Reservation,
-        deadline: tokio::time::Instant,
-    ) -> Option<read::DiskRead> {
-        if self.is_closing() {
-            self.record_disk_decision(read::DiskDecision::Closing);
-            return None;
-        }
-        let (cache, namespace) = {
-            let disk = self.disk.lock().unwrap();
-            let Some(cache) = disk.cache.clone() else {
-                self.record_disk_decision(read::DiskDecision::Unavailable);
-                return None;
-            };
-            let Some(namespace) = disk.namespace else {
-                self.record_disk_decision(read::DiskDecision::NamespaceIdentity);
-                return None;
-            };
-            (cache, namespace)
-        };
-        // Borrow one existing per-block bookkeeping credit for qualification.
-        // Only four funded read-work owners can enter the blocking executor;
-        // the remaining windows wait key-free on the existing FIFO semaphore.
-        let slot = match cache
-            .read_admission(
-                charge.split(crate::disk_cache::READ_WAIT_BYTES),
-                deadline.saturating_duration_since(tokio::time::Instant::now()),
-            )
-            .await
-        {
-            Ok(slot) => slot,
-            Err(reason) => {
-                self.record_disk_decision(read::DiskDecision::Admission);
-                read::debug_disk_fallback(&cache, reason);
-                return None;
-            }
-        };
-        let ns = self.namespace.clone();
-        let config = self.config.clone();
-        let counts = self.disk_decisions.clone();
-        let trace = metrics::context();
-        let qualified = slot
-            .qualify(move || {
-                let record = |reason: read::DiskDecision| {
-                    counts[reason as usize].fetch_add(1, Ordering::Relaxed);
-                    if let Some(trace) = &trace {
-                        trace.debug(
-                            "l2_read_eligibility",
-                            || serde_json::json!({"reason": reason.label()}),
-                        );
-                    }
-                };
-                // No namespace guard is held while waiting for an inode, and no
-                // guard escapes into disk/source I/O. The canonical snapshot remains
-                // charged to its original metadata owner; no identity Vec is made.
-                let check_namespace = || {
-                    let ns = match ns.try_lock() {
-                        Ok(ns) => ns,
-                        Err(std::sync::TryLockError::WouldBlock) => {
-                            record(read::DiskDecision::NamespaceContended);
-                            ns.lock().map_err(|_| read::DiskDecision::LockPoisoned)?
-                        }
-                        Err(_) => return Err(read::DiskDecision::LockPoisoned),
-                    };
-                    Self::check_disk_namespace(&ns, &snapshot.key)
-                };
-                check_namespace()?;
-                let state = match node.state.try_lock() {
-                    Ok(state) => state,
-                    Err(std::sync::TryLockError::WouldBlock) => {
-                        record(read::DiskDecision::InodeContended);
-                        node.state
-                            .lock()
-                            .map_err(|_| read::DiskDecision::LockPoisoned)?
-                    }
-                    Err(_) => return Err(read::DiskDecision::LockPoisoned),
-                };
-                Self::check_disk_state(&config, &state, generation)?;
-                if state.key != snapshot.key || state.size != snapshot.size {
-                    return Err(read::DiskDecision::Generation);
-                }
-                drop(state);
-                // A parent MoveLease can begin while the child inode is held.
-                // Revalidate names after that wait, without nesting the locks.
-                check_namespace()
-            })
-            .await;
-        match qualified {
-            Ok((slot, decision)) => {
-                charge.merge(slot.release_credit());
-                self.record_disk_decision(match decision {
-                    Ok(()) => read::DiskDecision::Eligible,
-                    Err(reason) => reason,
-                });
-                decision.ok().map(|()| read::DiskRead { cache, namespace })
-            }
-            Err(reason) => {
-                // Actual blocked work retains its credit. Source output was
-                // independently admitted and does not reclaim that live owner.
-                self.record_disk_decision(read::DiskDecision::Admission);
-                read::debug_disk_fallback(&cache, reason);
-                None
-            }
-        }
-    }
-
-    async fn qualify_disk_population<T>(
-        &self,
-        node: &Inode,
-        generation: u64,
-        deadline: tokio::time::Instant,
-        qualified: impl Fn(&State) -> T,
-    ) -> Option<T> {
-        let mut waited = false;
-        loop {
-            if tokio::time::Instant::now() >= deadline {
-                return None;
-            }
-            match self.check_disk_population(node, generation, &qualified) {
-                Ok(value) => return Some(value),
-                Err(
-                    reason @ (read::DiskDecision::NamespaceContended
-                    | read::DiskDecision::InodeContended),
-                ) => {
-                    if !waited {
-                        self.record_disk_decision(reason);
-                        waited = true;
-                    }
-                }
-                Err(_) => return None,
-            }
-            // Unlike required-read qualification, this also runs before cache
-            // startup, without a ReadAdmission. Retry in the existing funded fill
-            // instead of spawning another owner/blocking worker. No guard crosses
-            // this wait; cancellation drops it, and one cumulative population
-            // deadline bounds all retries, startup and spill admission.
-            tokio::time::sleep_until(
-                deadline.min(tokio::time::Instant::now() + Duration::from_millis(1)),
-            )
-            .await;
-        }
-    }
-
-    fn check_disk_population<T>(
-        &self,
-        node: &Inode,
-        generation: u64,
-        qualified: &impl Fn(&State) -> T,
-    ) -> std::result::Result<T, read::DiskDecision> {
-        if self.is_closing() {
-            return Err(read::DiskDecision::Closing);
-        }
-        // Both acquisitions are nonblocking, even when nested. Qualification and
-        // key construction observe namespace and inode state together.
-        let reason = |error| match error {
-            std::sync::TryLockError::WouldBlock => read::DiskDecision::NamespaceContended,
-            std::sync::TryLockError::Poisoned(_) => read::DiskDecision::LockPoisoned,
-        };
-        let ns = self.namespace.try_lock().map_err(reason)?;
-        let state = node.state.try_lock().map_err(|error| match error {
-            std::sync::TryLockError::WouldBlock => read::DiskDecision::InodeContended,
-            std::sync::TryLockError::Poisoned(_) => read::DiskDecision::LockPoisoned,
-        })?;
-        Self::check_disk_state(&self.config, &state, generation)?;
-        Self::check_disk_namespace(&ns, &state.key)?;
-        Ok(qualified(&state))
-    }
-
-    fn check_disk_state(
-        config: &Config,
-        state: &State,
-        generation: u64,
-    ) -> std::result::Result<(), read::DiskDecision> {
-        if state.deleted {
-            return Err(read::DiskDecision::Deleted);
-        }
-        if state.version != state.durable
-            || !state.extents.is_empty()
-            || state.visible_remote_size < state.size
-        {
-            return Err(read::DiskDecision::Dirty);
-        }
-        if state.pending_upload.is_some()
-            || state.rename_target.is_some()
-            || state.data_key.is_some()
-        {
-            return Err(read::DiskDecision::Pending);
-        }
-        if file_type(state.mode) != FileType::RegularFile {
-            return Err(read::DiskDecision::NotRegular);
-        }
-        if state
-            .remote
-            .as_ref()
-            .is_none_or(|head| head.size != state.size || head.etag.is_empty())
-        {
-            return Err(read::DiskDecision::RemoteIdentity);
-        }
-        if read::generation(state.version, state.remote.as_ref()) != generation {
-            return Err(read::DiskDecision::Generation);
-        }
-        if !config
-            .disk_cache_regex
-            .as_ref()
-            .is_some_and(|regex| regex.matches(&format!("/{}", state.key)))
-        {
-            return Err(read::DiskDecision::Excluded);
-        }
-        Ok(())
-    }
-
-    fn check_disk_namespace(
-        ns: &Namespace,
-        key: &str,
-    ) -> std::result::Result<(), read::DiskDecision> {
-        if key
-            .match_indices('/')
-            .map(|(end, _)| end)
-            .chain(std::iter::once(key.len()))
-            .any(|end| {
-                let prefix = &key[..end];
-                ns.moving.contains(prefix)
-                    || ns.pending_moves.contains_key(prefix)
-                    || ns.pending_deletes.contains_key(prefix)
-                    || ns.tombstones.contains_key(prefix)
-            })
-        {
-            return Err(read::DiskDecision::Pending);
-        }
-        Ok(())
-    }
-
-    async fn populate_disk(
-        &self,
-        node: &Inode,
-        generation: u64,
-        offset: u64,
-        block: &Block,
-        deadline: tokio::time::Instant,
-    ) {
-        if block.is_disk_origin() || self.disk_funding_bytes == 0 {
-            return;
-        }
-        if self
-            .qualify_disk_population(node, generation, deadline, |_| ())
-            .await
-            .is_none()
-        {
-            return;
-        }
-        self.start_disk_for_fill();
-        let startup = self.disk.lock().unwrap().startup.clone();
-        if let Some(startup) = startup
-            && !matches!(tokio::time::timeout_at(deadline, startup).await, Ok(Ok(())))
-        {
-            return;
-        }
-        let disk = {
-            let disk = self.disk.lock().unwrap();
-            let (Some(cache), Some(namespace)) = (disk.cache.clone(), disk.namespace) else {
-                return;
-            };
-            read::DiskRead { cache, namespace }
-        };
-        let mut relative = 0;
-        while relative < block.as_slice().len() {
-            let at = offset + relative as u64;
-            // Best-effort population uses the adapter's bounded copy/job admission.
-            // Revalidate namespace AND identity after every wait.
-            let slot = match disk.cache.spill_admission(deadline).await {
-                Ok(slot) => slot,
-                Err(reason) => {
-                    disk.cache.dropped_spill(reason);
-                    return;
-                }
-            };
-            let key = self
-                .qualify_disk_population(node, generation, deadline, |state| {
-                    let head = state.remote.as_ref().expect("qualified clean identity");
-                    let amount = (read::block_end(at, state.size).saturating_sub(at) as usize)
-                        .min(block.as_slice().len() - relative);
-                    crate::disk_cache::DiskKey::new(
-                        &disk.namespace,
-                        state.key.as_bytes(),
-                        head.etag.as_bytes(),
-                        state.size,
-                        at,
-                        amount,
-                    )
-                    .ok()
-                })
-                .await;
-            let Some(Some(key)) = key else {
-                return;
-            };
-            let end = relative + key.covered_len();
-            // No cache/inode/namespace lock and no await while copying. Adapter
-            // owns only its admitted visible copy, never this full source backing.
-            let part = block.slice(relative..end);
-            slot.demote(key, part);
-            relative = end;
-        }
-    }
-
     pub(crate) fn charge_metadata(
         &self,
         bytes: usize,
@@ -1160,7 +682,11 @@ impl Filesystem {
             inodes: namespace.inodes.clone(),
             kernel_lookup_entries: std::sync::atomic::AtomicU64::new(1),
             namespace: Arc::new(Mutex::new(namespace)),
-            ingress: Budget::new(ingress_bytes)?,
+            ingress: if ingress_bytes == 0 {
+                Budget::disabled()
+            } else {
+                Budget::new(ingress_bytes)?
+            },
             metadata,
             data: Budget::new(data_bytes)?,
             disk: Arc::new(Mutex::new(DiskTier {
@@ -1182,7 +708,11 @@ impl Filesystem {
             flushers: Arc::new(Semaphore::new(config.max_flushers)),
             upload_admission: write::UploadAdmission::new(&config),
             metadata_slots: Arc::new(Semaphore::new(config.max_requests)),
+            cold_requests: flights::Flights::default(),
             directory_pages: moka::sync::Cache::builder()
+                // Immediate reuse is the next kernel frame. TinyLFU can reject
+                // this page behind frequently accessed, already consumed ones.
+                .eviction_policy(moka::policy::EvictionPolicy::lru())
                 .max_capacity(config.entry_limit)
                 .weigher(|_, page: &Arc<DirectoryPage>| page.entries.len().max(1) as u32)
                 .expire_after(DirectoryPageExpiry {
@@ -1212,7 +742,7 @@ impl Filesystem {
     }
 
     pub fn check_write(&self) -> Result<()> {
-        if self.config.mount_options.iter().any(|v| v == "ro") {
+        if self.config.read_only() {
             return Err(Error::Fs(libc::EROFS));
         }
         if self.closing.load(Ordering::Acquire) {
@@ -1231,347 +761,6 @@ impl Filesystem {
             return Err(Error::Fs(libc::ENOTDIR));
         }
         child(&state.key, name)
-    }
-
-    pub async fn lookup(&self, parent: u64, name: &str) -> Result<Arc<Inode>> {
-        let started = std::time::Instant::now();
-        let key = self.child_key(parent, name)?;
-        if self.config.effective_list_type() == crate::config::ListType::Extended
-            && !self.config.stat_cache_ttl.is_zero()
-        {
-            let preload = {
-                let mut ns = self.lock_namespace();
-                let negative = ns
-                    .get(parent)?
-                    .state
-                    .lock()
-                    .unwrap()
-                    .negative_lookups
-                    .get(name)
-                    .is_some_and(|fetched| fetched.elapsed() < self.config.stat_cache_ttl);
-                let preload = !ns.is_moving(&key)
-                    && !ns.is_deleting(&key)
-                    && !ns.hidden(&key)
-                    && ns.named(&key).is_none()
-                    && !negative;
-                if preload && self.cached_directory_absence(&ns, parent, &key) {
-                    return Err(Error::Fs(libc::ENOENT));
-                }
-                preload
-            };
-            if preload {
-                // Speculation is optional. An absent/failed/standard-metadata
-                // page never replaces the normal authoritative lookup below.
-                let _ =
-                    tokio::time::timeout(self.config.http_timeout, self.preload_directory(parent))
-                        .await;
-            }
-        }
-        let (epoch, observed) = {
-            let mut ns = self.lock_namespace();
-            if ns.is_moving(&key) {
-                return Err(self.again("lookup_moving"));
-            }
-            if ns.is_deleting(&key) {
-                return Err(self.again("lookup_deleting"));
-            }
-            if ns.hidden(&key) {
-                return Err(Error::Fs(libc::ENOENT));
-            }
-            if let Some(node) = ns.named(&key) {
-                let state = node.state.lock().unwrap();
-                if state.rename_target.is_some()
-                    || state.data_key.is_some()
-                    || state.version > state.durable
-                    || state.metadata_known && state.fetched.elapsed() < self.config.stat_cache_ttl
-                    || file_type(state.mode) == FileType::Directory
-                        && ns.has_dirty_descendants(&key)
-                {
-                    drop(state);
-                    return Ok(node);
-                }
-            }
-            if self.config.negative_lookup_cache_size > 0 {
-                let parent = ns.get(parent)?;
-                let mut state = parent.state.lock().unwrap();
-                if state
-                    .negative_lookups
-                    .get(name)
-                    .is_some_and(|when| when.elapsed() < self.config.stat_cache_ttl)
-                {
-                    return Err(Error::Fs(libc::ENOENT));
-                }
-                state.negative_lookups.remove(name);
-            }
-            if self.cached_directory_absence(&ns, parent, &key) {
-                return Err(Error::Fs(libc::ENOENT));
-            }
-            (
-                ns.epoch,
-                ns.named(&key).map(|node| {
-                    let s = node.state.lock().unwrap();
-                    (
-                        node.ino,
-                        s.version,
-                        s.remote.as_ref().map(|h| h.etag.clone()),
-                    )
-                }),
-            )
-        };
-        let (directory, head) = match self.store.head(&key).await {
-            Ok(head) => (false, Some(head)),
-            Err(error) if not_found(&error) => {
-                let marker = if self.config.no_dir_object {
-                    None
-                } else {
-                    match self.store.head(&format!("{key}/")).await {
-                        Ok(head) => Some(head),
-                        Err(error) if not_found(&error) => None,
-                        Err(error) => return Err(error),
-                    }
-                };
-                if let Some(head) = marker {
-                    (true, Some(head))
-                } else {
-                    if self.config.no_implicit_dir {
-                        return Err(self.missing(parent, name, &key, epoch, started, &observed)?);
-                    }
-                    let page = self.store.list(&format!("{key}/"), Some("/"), None).await?;
-                    if page.objects.is_empty() && page.common_prefixes.is_empty() {
-                        return Err(self.missing(parent, name, &key, epoch, started, &observed)?);
-                    }
-                    (true, None)
-                }
-            }
-            Err(error) => return Err(error),
-        };
-        let charge = self
-            .admit_metadata(
-                if self.metadata.enabled() {
-                    Inode::metadata_estimate(&key, head.as_ref())
-                } else {
-                    0
-                },
-                observed.is_none(),
-            )
-            .await?;
-        let mut ns = self.lock_namespace();
-        {
-            let parent = ns.get(parent)?;
-            let state = parent.state.lock().unwrap();
-            if state.deleted || child(&state.key, name)? != key {
-                return Err(self.again("lookup_parent_changed"));
-            }
-        }
-        if ns.is_moving(&key) || ns.is_deleting(&key) || ns.hidden(&key) {
-            return Err(self.again("lookup_binding_busy"));
-        }
-        if let Some(node) = ns.named(&key) {
-            let mut fresh =
-                Inode::new_admitted(node.ino, key.clone(), directory, head, &self.config, charge)?
-                    .state
-                    .into_inner()
-                    .unwrap();
-            fresh.fetched = started;
-            let mut state = node.state.lock().unwrap();
-            if observed.as_ref()
-                != Some(&(
-                    node.ino,
-                    state.version,
-                    state.remote.as_ref().map(|h| h.etag.clone()),
-                ))
-            {
-                return Err(self.again("lookup_generation_changed"));
-            }
-            if state.can_replace_metadata(started) {
-                state.replace_metadata(fresh)?;
-            }
-            drop(state);
-            return Ok(node);
-        }
-        if observed.is_some() {
-            return Err(self.again("lookup_binding_removed"));
-        }
-        ns.try_install(&key, |ino| {
-            let node =
-                Inode::new_admitted(ino, key.clone(), directory, head, &self.config, charge)?;
-            node.state.lock().unwrap().fetched = started;
-            Ok(node)
-        })
-    }
-
-    fn cached_directory_absence(&self, ns: &Namespace, parent: u64, key: &str) -> bool {
-        if self.config.negative_lookup_cache_size == 0 || ns.named(key).is_some() {
-            return false;
-        }
-        let Ok(parent) = ns.get(parent) else {
-            return false;
-        };
-        let state = parent.state.lock().unwrap();
-        if state.deleted
-            || ns.names.get(&state.key) != Some(&parent.ino)
-            || ns.is_moving(&state.key)
-            || ns.is_deleting(&state.key)
-        {
-            return false;
-        }
-        let prefix = if state.key.is_empty() {
-            String::new()
-        } else {
-            format!("{}/", state.key)
-        };
-        if !key.strip_prefix(&prefix).is_some_and(direct_directory_name) {
-            return false;
-        }
-        // Only proven-complete directories enter this existing, charged cache.
-        // The shared flat page may contain names outside the emitted READDIR
-        // chunk, including marker objects or descendants of implicit directories.
-        self.subtree_pages
-            .get(&(ns.epoch, prefix))
-            .is_some_and(|page| {
-                page.fetched.elapsed() < self.config.stat_cache_ttl
-                    && !page.objects.iter().any(|(listed, _)| {
-                        listed.as_str() == key
-                            || listed
-                                .strip_prefix(key)
-                                .is_some_and(|rest| rest.starts_with('/'))
-                    })
-            })
-    }
-
-    async fn preload_directory(&self, parent: u64) -> Result<()> {
-        let node = self.node(parent)?;
-        let _gate = node.preload.lock().await;
-        let Some((prefix, epoch)) = self.preload_snapshot(&node)? else {
-            return Ok(());
-        };
-        let fetched = std::time::Instant::now();
-        let page = self.store.list(&prefix, Some("/"), None).await;
-        {
-            let mut ns = self.lock_namespace();
-            if ns.epoch != epoch {
-                return Err(self.again("preload_epoch_changed"));
-            }
-            // This records an attempt, not an authoritative negative listing.
-            if let Ok(charge) = self
-                .metadata
-                .charge(std::mem::size_of::<(u64, Instant)>() + crate::metadata_budget::LINKS)
-            {
-                self.preloaded_directories
-                    .insert(parent, Arc::new((fetched, charge)));
-            }
-            ns.hidden("");
-        }
-        for object in page?
-            .objects
-            .into_iter()
-            .take(crate::backend::extended_list::MAX_PAGE_ENTRIES)
-        {
-            self.preload_object(object, &prefix, epoch, fetched).await?;
-        }
-        Ok(())
-    }
-
-    fn preload_snapshot(&self, node: &Inode) -> Result<Option<(String, u64)>> {
-        let ns = self.lock_namespace();
-        if self
-            .preloaded_directories
-            .get(&node.ino)
-            .is_some_and(|fetched| fetched.0.elapsed() < self.config.stat_cache_ttl)
-        {
-            return Ok(None);
-        }
-        let state = node.state.lock().unwrap();
-        if state.deleted || ns.is_moving(&state.key) || ns.is_deleting(&state.key) {
-            return Err(self.again("preload_binding_busy"));
-        }
-        let prefix = if state.key.is_empty() {
-            String::new()
-        } else {
-            format!("{}/", state.key)
-        };
-        Ok(Some((prefix, ns.epoch)))
-    }
-
-    fn preload_missing(&self, ns: &Namespace, key: &str, epoch: u64) -> Result<bool> {
-        if ns.epoch != epoch {
-            return Err(self.again("preload_epoch_changed"));
-        }
-        Ok(!ns.tombstones.contains_key(key)
-            && !ns.is_moving(key)
-            && !ns.is_deleting(key)
-            && ns.named(key).is_none())
-    }
-
-    async fn preload_object(
-        &self,
-        object: crate::backend::extended_list::ListedObject,
-        prefix: &str,
-        epoch: u64,
-        fetched: Instant,
-    ) -> Result<()> {
-        if !Self::preload_regular_object(&object, prefix)? {
-            return Ok(());
-        }
-        if !self.preload_missing(&self.lock_namespace(), &object.key, epoch)? {
-            return Ok(());
-        }
-        let (key, entry) = listed_object(object, fetched, &self.metadata)?;
-        // Speculation uses the same yielding admission as authoritative lookups;
-        // never retain the namespace mutex across this cancellable scan.
-        let charge = self
-            .admit_metadata(
-                if self.metadata.enabled() {
-                    Inode::metadata_estimate(&key, None)
-                } else {
-                    0
-                },
-                true,
-            )
-            .await?;
-        self.install_preloaded(key, entry, fetched, epoch, charge)
-    }
-
-    fn install_preloaded(
-        &self,
-        key: crate::metadata_budget::SharedKey,
-        entry: DirectoryMetadata,
-        fetched: Instant,
-        epoch: u64,
-        charge: crate::metadata_budget::MetadataCharge,
-    ) -> Result<()> {
-        let mut ns = self.lock_namespace();
-        if !self.preload_missing(&ns, &key, epoch)? {
-            return Ok(());
-        }
-        ns.try_install(&key, |ino| {
-            let node = Inode::cached_admitted(
-                ino,
-                key.clone(),
-                false,
-                entry.head,
-                entry.last_modified,
-                &self.config,
-                charge,
-            )?;
-            node.state.lock().unwrap().fetched = fetched;
-            Ok(node)
-        })?;
-        Ok(())
-    }
-
-    fn preload_regular_object(
-        object: &crate::backend::extended_list::ListedObject,
-        prefix: &str,
-    ) -> Result<bool> {
-        let Some(name) = object.key.strip_prefix(prefix) else {
-            return Err(Error::InvalidResponse("preload prefix escape".into()));
-        };
-        if name.is_empty() || name.contains('/') {
-            return Ok(false);
-        }
-        child(prefix.trim_end_matches('/'), name)?;
-        Ok(object.metadata.is_some() && object.etag.as_ref().is_some_and(|etag| !etag.is_empty()))
     }
 
     pub fn forget(&self, ino: u64, count: u64) {
@@ -1643,7 +832,7 @@ impl Filesystem {
             // An implicit directory may acquire a marker with authoritative metadata.
             // Skip its HEAD only when directory objects are explicitly disabled.
             let fetched = if list_only {
-                let page = self.store.list(&format!("{key}/"), Some("/"), None).await;
+                let page = self.implicit_directory_probe(&key).await;
                 match page {
                     Ok(page) if !page.objects.is_empty() || !page.common_prefixes.is_empty() => {
                         Ok(None)
@@ -1665,7 +854,7 @@ impl Filesystem {
                     Err(error)
                         if directory && not_found(&error) && !self.config.no_implicit_dir =>
                     {
-                        match self.store.list(&format!("{key}/"), Some("/"), None).await {
+                        match self.implicit_directory_probe(&key).await {
                             Ok(page)
                                 if !page.objects.is_empty() || !page.common_prefixes.is_empty() =>
                             {
@@ -1741,69 +930,6 @@ impl Filesystem {
             Ok(node)
         }))
     }
-    fn missing(
-        &self,
-        parent: u64,
-        name: &str,
-        key: &str,
-        epoch: u64,
-        started: std::time::Instant,
-        observed: &Option<(u64, u64, Option<String>)>,
-    ) -> Result<Error> {
-        let mut ns = self.lock_namespace();
-        if ns.epoch != epoch {
-            return Ok(self.again("missing_epoch_changed"));
-        }
-        if let Some(node) = ns.named(key) {
-            let mut state = node.state.lock().unwrap();
-            if state.version > state.durable
-                || file_type(state.mode) == FileType::Directory && ns.has_dirty_descendants(key)
-                || observed.as_ref()
-                    != Some(&(
-                        node.ino,
-                        state.version,
-                        state.remote.as_ref().map(|h| h.etag.clone()),
-                    ))
-            {
-                return Ok(self.again("missing_generation_changed"));
-            }
-            state.deleted = true;
-            drop(state);
-            ns.names.remove(key);
-            ns.changed(key);
-        }
-        if self.config.negative_lookup_cache_size > 0
-            && started.elapsed() < self.config.stat_cache_ttl
-        {
-            let node = ns.get(parent)?;
-            let mut state = node.state.lock().unwrap();
-            state
-                .negative_lookups
-                .retain(|_, when| when.elapsed() < self.config.stat_cache_ttl);
-            if state.negative_lookups.len() >= self.config.negative_lookup_cache_size
-                && !state.negative_lookups.contains_key(name)
-                && let Some(oldest) = state
-                    .negative_lookups
-                    .iter()
-                    .min_by_key(|(_, when)| *when)
-                    .map(|(name, _)| name.clone())
-            {
-                state.negative_lookups.remove(&oldest);
-            }
-            state.settle_metadata();
-            let growth = name.len()
-                + std::mem::size_of::<(String, std::time::Instant)>()
-                + crate::metadata_budget::LINKS;
-            // Negative caching is optional: lack of cache space must not turn
-            // an authoritative ENOENT into an admission failure.
-            if state.admit_metadata(growth).is_ok() {
-                state.negative_lookups.insert(name.into(), started);
-                state.settle_metadata();
-            }
-        }
-        Ok(Error::Fs(libc::ENOENT))
-    }
-
     pub(crate) fn namespace_pressure(&self) -> bool {
         let limit = self.config.entry_limit;
         let headroom = (limit / 2).min(
@@ -1890,7 +1016,7 @@ impl Filesystem {
     ) -> Result<Arc<Inode>> {
         self.check_write()?;
         let key = self.child_key(parent, name)?;
-        match self.lookup(parent, name).await {
+        match self.lookup_inner(parent, name, false).await {
             Ok(_) => return Err(Error::Fs(libc::EEXIST)),
             Err(error) if not_found(&error) => {}
             Err(error) => return Err(error),
@@ -1980,602 +1106,6 @@ impl Filesystem {
             .await
     }
 
-    /// Publish the requested result while retaining the caller-owned load future.
-    /// A returned error belongs to read-ahead after a successful publication.
-    pub async fn read_reply(
-        &self,
-        ino: u64,
-        offset: u64,
-        length: usize,
-        ready: impl FnOnce(Result<Block>) + Send,
-    ) -> Option<Error> {
-        self.read_reply_inner(ino, offset, length, false, None, ready)
-            .await
-    }
-
-    /// Send bytes synchronously without allowing a reply to pin its GET owner.
-    pub async fn read_reply_data(
-        &self,
-        ino: u64,
-        offset: u64,
-        length: usize,
-        ready: impl FnOnce(Result<&[u8]>) + Send,
-    ) -> Option<Error> {
-        self.read_reply_data_with_pattern(ino, offset, length, None, ready)
-            .await
-    }
-
-    async fn read_reply_data_with_pattern(
-        &self,
-        ino: u64,
-        offset: u64,
-        length: usize,
-        pattern: Option<&Mutex<read::Pattern>>,
-        ready: impl FnOnce(Result<&[u8]>) + Send,
-    ) -> Option<Error> {
-        self.read_reply_inner(
-            ino,
-            offset,
-            length,
-            true,
-            pattern,
-            move |result| match result {
-                Ok(block) => ready(Ok(block.as_slice())),
-                Err(error) => ready(Err(error)),
-            },
-        )
-        .await
-    }
-
-    async fn read_reply_inner(
-        &self,
-        ino: u64,
-        offset: u64,
-        length: usize,
-        borrow_reply: bool,
-        pattern: Option<&Mutex<read::Pattern>>,
-        ready: impl FnOnce(Result<Block>) + Send,
-    ) -> Option<Error> {
-        let mut ready = Some(ready);
-        let result = self
-            .read_inner(ino, offset, length, borrow_reply, pattern, &mut ready)
-            .await;
-        if let Some(ready) = ready {
-            ready(result.map(|block| block.expect("unpublished read owns its result")));
-            None
-        } else {
-            result.err()
-        }
-    }
-
-    pub async fn read(&self, ino: u64, offset: u64, length: usize) -> Result<Block> {
-        Ok(self
-            .read_inner(
-                ino,
-                offset,
-                length,
-                false,
-                None,
-                &mut None::<fn(Result<Block>)>,
-            )
-            .await?
-            .expect("a read without early publication retains its result"))
-    }
-
-    async fn read_inner(
-        &self,
-        ino: u64,
-        offset: u64,
-        length: usize,
-        borrow_reply: bool,
-        pattern: Option<&Mutex<read::Pattern>>,
-        ready: &mut Option<impl FnOnce(Result<Block>) + Send>,
-    ) -> Result<Option<Block>> {
-        if length > MAX_IO {
-            return Err(Error::Fs(libc::EINVAL));
-        }
-        let node = self.node(ino)?;
-        let (size, clean, generation, version, etag, mut single_buffer) = {
-            let state = node.state.lock().unwrap();
-            if state.deleted {
-                return Err(Error::Fs(libc::ENOENT));
-            }
-            (
-                state.size,
-                state.version == state.durable,
-                read::generation(state.version, state.remote.as_ref()),
-                state.version,
-                state.remote.as_ref().map(|remote| remote.etag.clone()),
-                state.version == state.durable
-                    && state.extents.is_empty()
-                    && state.remote.is_some()
-                    && state.visible_remote_size >= state.size,
-            )
-        };
-        let length = length.min(size.saturating_sub(offset) as usize);
-        // Track every nonempty caller read, including cache hits. Backend misses
-        // are not the access stream: skipping hits turns contiguous kernel reads
-        // into apparent seeks at the next read-ahead boundary.
-        let window = if length > 0 {
-            pattern
-                .unwrap_or(&node.pattern)
-                .lock()
-                .unwrap()
-                .prefetch(offset, length, &self.config)
-        } else {
-            0
-        };
-        if !read::current(&node, generation) {
-            return Err(self.again("read_generation_after_admission"));
-        }
-        if length == 0 {
-            return self.admit(0).await?.copy(&[]).map(Some);
-        }
-        // Without persistent eligibility, optional bytes have nowhere to live
-        // after this request. Do not download and discard a speculative tail.
-        let persistent = self.disk_funding_bytes > 0
-            && matches!(
-                self.disk_cache_state(),
-                Some(
-                    crate::disk_cache::State::Prepared
-                        | crate::disk_cache::State::Recovering
-                        | crate::disk_cache::State::Ready
-                )
-            )
-            && self.disk_eligible(&node, generation);
-        let budgets = self.effective_budgets();
-        let mut start = if clean && persistent {
-            offset / read::READ_BLOCK_BYTES as u64 * read::READ_BLOCK_BYTES as u64
-        } else {
-            offset
-        };
-        let window_limit = if single_buffer {
-            budgets.max_effective_window_bytes
-        } else {
-            budgets.max_overlay_window_bytes
-        };
-        if offset - start + length as u64 > window_limit as u64 {
-            start = offset;
-        }
-        let mut relative = (offset - start) as usize;
-        let mut prefetch = if clean && persistent {
-            window
-                .max(relative + length)
-                .min(window_limit)
-                .min(size.saturating_sub(start) as usize)
-        } else {
-            length
-        };
-        let chunk = budgets.read_parallel_chunk_bytes.max(1);
-        // A budget-limited large window should end on a configured parallel
-        // chunk boundary, not add another partial GET at every refill. EOF keeps
-        // its exact tail, and the caller's requested range always fits.
-        if clean && prefetch < window && start + (prefetch as u64) < size && prefetch >= chunk {
-            prefetch = (prefetch / chunk * chunk).max(relative + length);
-        }
-        if persistent {
-            prefetch = pattern
-                .unwrap_or(&node.pattern)
-                .lock()
-                .unwrap()
-                .persistent_window(generation, start, relative + length, prefetch);
-        }
-        // Canonical L2 lookup already handles an unaligned requested span.
-        // Without a speculative tail, alignment must not widen a source miss,
-        // including when the interval hint suppressed another read-ahead window.
-        if prefetch == relative + length {
-            start = offset;
-            prefetch = length;
-            relative = 0;
-        }
-        // FUSE may issue neighboring reads before the first window completes.
-        // Waiting readers must not reserve another whole window and evict the
-        // very fill they can reuse. Recheck after wakeup and after taking ownership.
-        let fill = 'fill: loop {
-            let admission = read::start_fill(&node, generation, start, start + prefetch as u64);
-            match admission {
-                read::FillAdmission::Leader(owner) => {
-                    self.diagnostics.debug("read_fill", || {
-                        serde_json::json!({
-                            "role": "leader", "offset": start, "bytes": prefetch,
-                        })
-                    });
-                    break owner;
-                }
-                read::FillAdmission::Wait(mut waiting) => {
-                    self.diagnostics.debug("read_fill", || {
-                        serde_json::json!({
-                            "role": "follower", "offset": start, "bytes": prefetch,
-                        })
-                    });
-                    let mut reply = None;
-                    loop {
-                        if !read::current(&node, generation) {
-                            return Err(self.again("read_generation_after_fill_wait"));
-                        }
-                        let progress = *waiting.progress.borrow();
-                        // A follower must not take permits needed by a producer
-                        // still flushing/admitting. Once fully admitted, retain
-                        // output credit so published chunks cannot pin an older
-                        // FIFO waiter while this follower queues for output.
-                        if progress != read::FillProgress::Admitting {
-                            if reply.is_none() {
-                                reply = Some(match self.data.try_reserve(length) {
-                                    Ok(reply) => reply,
-                                    Err(Error::Fs(libc::ENOMEM)) => {
-                                        drop(waiting);
-                                        drop(self.admit(length).await?);
-                                        continue 'fill;
-                                    }
-                                    Err(error) => return Err(error),
-                                });
-                            }
-                            if let Some(block) =
-                                waiting.read(offset, length, reply.as_mut().unwrap())
-                            {
-                                self.read_metrics.cache_hit(length);
-                                return Ok(Some(block));
-                            }
-                        }
-                        if progress == read::FillProgress::Done {
-                            break;
-                        }
-                        metrics::observe(&self.diagnostics, Stage::FillWait, async {
-                            let _ = tokio::time::timeout(
-                                self.config.request_timeout,
-                                waiting.progress.changed(),
-                            )
-                            .await
-                            .map_err(|_| Error::Timeout("overlapping read fill"))?;
-                            Ok(())
-                        })
-                        .await?;
-                    }
-                }
-            }
-        };
-        // Atomically admit all payload/GET/output buffers before the first
-        // allocation; otherwise competing readers could each pin half a lane.
-        let (charge, snapshot) = loop {
-            let charge = self
-                .admit(
-                    (if single_buffer { 1 } else { 2 }) * prefetch
-                        + length
-                        + if single_buffer && self.disk_funding_bytes > 0 {
-                            read::disk_window_admission(start, start + prefetch as u64, size)
-                                + self.disk_gap_pipeline_bytes(read::disk_coverage(
-                                    start,
-                                    start + prefetch as u64,
-                                    size,
-                                ))
-                        } else {
-                            0
-                        },
-                )
-                .await?;
-            // Capture payload owners only after admission. Pinning dirty extents
-            // while waiting for their own permits would deadlock a pressured read.
-            let snapshot = read::snapshot(&node)?;
-            let available = (snapshot.size.saturating_sub(start)).min(prefetch as u64) as usize;
-            if single_buffer && !write::remote_only(&snapshot, start, available) {
-                drop(snapshot);
-                drop(charge);
-                single_buffer = false;
-                prefetch = prefetch.min(budgets.max_overlay_window_bytes);
-                if prefetch < window && start + (prefetch as u64) < size && prefetch >= chunk {
-                    prefetch = (prefetch / chunk * chunk).max(relative + length);
-                }
-                continue;
-            }
-            // A clean L2 plan includes short-EOF disk coverage for the original
-            // size/generation. Admission can flush writers while it waits: drop
-            // obsolete admission and let the caller retry before any splits.
-            // Dirty-overlay replanning above and RAM-only reads stay unchanged.
-            if single_buffer
-                && self.disk_funding_bytes > 0
-                && (snapshot.size != size
-                    || read::generation(snapshot.version, snapshot.remote.as_ref()) != generation)
-            {
-                return Err(self.again("read_generation_after_window_admission"));
-            }
-            break (charge, Arc::new(snapshot));
-        };
-        fill.admitted();
-        let cacheable = clean
-            && snapshot.version == version
-            && snapshot.remote.as_ref().map(|head| head.etag.clone()) == etag;
-        self.load_window(
-            read::Window {
-                snapshot,
-                range: start..start + prefetch as u64,
-                charge,
-                single_buffer,
-                cache_key: cacheable.then_some((ino, generation)),
-                fill,
-            },
-            offset,
-            length,
-            borrow_reply,
-            ready,
-        )
-        .await
-    }
-
-    async fn load_window(
-        &self,
-        window: read::Window,
-        offset: u64,
-        length: usize,
-        borrow_reply: bool,
-        ready: &mut Option<impl FnOnce(Result<Block>) + Send>,
-    ) -> Result<Option<Block>> {
-        let read::Window {
-            snapshot,
-            range,
-            mut charge,
-            single_buffer,
-            cache_key,
-            fill,
-        } = window;
-        let deadline = self.config.request_timeout.min(Duration::from_millis(250));
-        let mut population_wait = deadline;
-        let disk = if let Some((_, generation)) = cache_key.filter(|_| {
-            single_buffer
-                && self.disk_funding_bytes > 0
-                && range.start < range.end.min(snapshot.size)
-        }) {
-            self.disk_read_window(
-                fill.node().clone(),
-                generation,
-                snapshot.clone(),
-                &mut charge,
-                tokio::time::Instant::now() + deadline,
-            )
-            .await
-        } else {
-            if self.disk_funding_bytes > 0 {
-                self.record_disk_decision(read::DiskDecision::Window);
-            }
-            None
-        };
-        let disk_reserved = single_buffer && self.disk_funding_bytes > 0;
-        // At most max_requests range tasks coexist. Their fixed metadata pool
-        // is admitted atomically with the window and shared, not re-reserved for
-        // each hole/task turnover. Clones keep it funded through task cancellation.
-        let pipeline_funding = disk_reserved.then(|| {
-            Arc::new(
-                charge.split(self.disk_gap_pipeline_bytes(read::disk_coverage(
-                    range.start,
-                    range.end,
-                    snapshot.size,
-                ))),
-            )
-        });
-        let chunk = self.effective_budgets().read_parallel_chunk_bytes.max(1);
-        let mut output = charge.split(length);
-        // The snapshot may have shrunk while admission flushed another generation.
-        let available = length.min(snapshot.size.saturating_sub(offset) as usize);
-        let mut reply = Some(output.split(available));
-        drop(output);
-        let mut result = if available == 0 {
-            Some(reply.take().expect("empty reply admission").zeroed())
-        } else {
-            None
-        };
-        let mut remaining = available;
-        let mut delivered = metrics::ReadBytes::default();
-        if remaining == 0
-            && let Some(ready) = ready.take()
-        {
-            ready(Ok(result.take().expect("empty requested result")));
-        }
-        let end = range.end.min(snapshot.size);
-        let mut tasks = tokio::task::JoinSet::new();
-        let (sender, mut chunks) = tokio::sync::mpsc::channel(self.config.max_requests);
-        let mut next = range.start;
-        let mut source_error = None;
-        'receive: while next < end || !tasks.is_empty() || !chunks.is_empty() {
-            while next < end && tasks.len() < self.config.max_requests {
-                let at = next;
-                let mut amount = (end - next).min(chunk as u64) as usize;
-                if disk_reserved && next + (amount as u64) < end {
-                    let aligned_end = (next + amount as u64) / read::READ_BLOCK_BYTES as u64
-                        * read::READ_BLOCK_BYTES as u64;
-                    if aligned_end > next {
-                        amount = (aligned_end - next) as usize;
-                    }
-                }
-                next += amount as u64;
-                let mut owner = charge.split((if single_buffer { 1 } else { 2 }) * amount);
-                let disk_charge = (disk_reserved && disk.is_some())
-                    .then(|| charge.split(read::disk_window_admission(at, next, snapshot.size)));
-                let disk = disk.clone();
-                let node = fill.node().clone();
-                let generation = cache_key.map(|(_, generation)| generation);
-                let (store, snapshot) = (self.store.clone(), snapshot.clone());
-                let metrics = self.read_metrics.clone();
-                let diagnostics = self.diagnostics.clone();
-                let context = metrics::context();
-                let sender = sender.clone();
-                let pipeline_funding = pipeline_funding.clone();
-                tasks.spawn(metrics::scope(context, async move {
-                    let _pipeline_funding = pipeline_funding;
-                    metrics.fill_jobs.inc();
-                    let result = async {
-                        let local = Budget::new(2 * amount)?;
-                        let output =
-                            crate::backend::RangeSink::new(sender.clone(), owner.split(amount))
-                                .with_diagnostics(diagnostics);
-                        if single_buffer {
-                            if let (Some(disk), Some(admission), Some(generation)) =
-                                (disk, disk_charge, generation)
-                            {
-                                return read::load_disk_range(
-                                    &store,
-                                    &snapshot,
-                                    at..at + amount as u64,
-                                    &local,
-                                    &output,
-                                    &sender,
-                                    read::DiskRange {
-                                        disk,
-                                        node,
-                                        generation,
-                                        admission,
-                                        deadline,
-                                    },
-                                )
-                                .await;
-                            }
-                            store
-                                .read_range_chunks(
-                                    &snapshot.key,
-                                    at,
-                                    amount,
-                                    &snapshot
-                                        .remote
-                                        .as_ref()
-                                        .expect("clean remote snapshot")
-                                        .read_head(),
-                                    &local,
-                                    &output,
-                                )
-                                .await
-                        } else {
-                            let block =
-                                write::materialize(&store, &snapshot, at, amount, &local).await?;
-                            output.send(at, block).await
-                        }
-                    }
-                    .await;
-                    if result.is_err() {
-                        metrics.fill_errors.inc();
-                    }
-                    (at, result)
-                }));
-            }
-            let completed = tokio::select! {
-                // A producer can finish with a late body error after enqueueing
-                // valid requested bytes. Process those bytes before its result.
-                biased;
-                value = chunks.recv(), if !chunks.is_empty() || !tasks.is_empty() => {
-                    Some(value.expect("window retains its delivery sender"))
-                }
-                completed = tasks.join_next(), if !tasks.is_empty() => {
-                    let (at, outcome) = match completed.expect("nonempty read task set") {
-                        Ok(value) => value,
-                        Err(_) => {
-                            tasks.abort_all();
-                            while tasks.join_next().await.is_some() {}
-                            return Err(Error::Cancelled);
-                        }
-                    };
-                    if let Err(error) = outcome {
-                        let chunk_end = (at + chunk as u64).min(end);
-                        if at >= offset + available as u64 || chunk_end <= offset {
-                            // Optional read-ahead cannot cancel a healthy requested
-                            // dependency, irrespective of completion order.
-                            source_error.get_or_insert(error);
-                            continue;
-                        }
-                        tasks.abort_all();
-                        while tasks.join_next().await.is_some() {}
-                        if remaining == 0 {
-                            // Preserve the observable late error, but allow the
-                            // validated, already-delivered prefix to populate
-                            // after source consumption has stopped.
-                            source_error = Some(error);
-                            break 'receive;
-                        }
-                        return Err(error);
-                    }
-                    None
-                }
-            };
-            let Some((at, block)) = completed else {
-                continue;
-            };
-            if block.is_disk_origin() {
-                self.disk_read_bytes
-                    .fetch_add(block.as_slice().len() as u64, Ordering::Relaxed);
-            } else if single_buffer {
-                self.read_metrics
-                    .remote_bytes
-                    .inc_by(block.as_slice().len() as u64);
-            }
-            let left = at.max(offset);
-            let right = (at + block.as_slice().len() as u64).min(offset + available as u64);
-            if right > left {
-                let bytes = right - left;
-                if !single_buffer {
-                    delivered.overlay += bytes;
-                } else if block.is_disk_origin() {
-                    delivered.l2 += bytes;
-                } else {
-                    delivered.remote += bytes;
-                }
-                if borrow_reply && remaining == available && right - left == available as u64 {
-                    // The delivered immutable owner already covers the reply.
-                    // Retain its complete backing charge instead of allocating a copy.
-                    result = Some(block.slice((left - at) as usize..(right - at) as usize));
-                    drop(reply.take());
-                } else {
-                    result
-                        .get_or_insert_with(|| {
-                            reply.take().expect("composed reply admission").zeroed()
-                        })
-                        .as_mut_slice()
-                        [(left - offset) as usize..(right - offset) as usize]
-                        .copy_from_slice(
-                            &block.as_slice()[(left - at) as usize..(right - at) as usize],
-                        );
-                }
-                remaining -= (right - left) as usize;
-            }
-            if remaining == 0
-                && let Some(ready) = ready.take()
-            {
-                self.read_metrics.completed(std::mem::take(&mut delivered));
-                ready(Ok(result.take().expect("completed requested result")));
-            }
-            if cache_key.is_some_and(|(_, generation)| read::current(fill.node(), generation)) {
-                // Subscribed readers share only this active producer's validated
-                // immutable owners. The registry removes them at producer exit.
-                fill.publish(at, block);
-            }
-        }
-        // Consume all required/source tasks before optional population can wait.
-        // FillGuard already owns the admitted published chunks for subscribers;
-        // walk those owners one at a time, without another payload/work ledger or
-        // holding its mutex across qualification/admission/I/O waits.
-        if let Some((_, generation)) = cache_key {
-            let mut index = 0;
-            while !population_wait.is_zero() {
-                let Some((at, block)) = fill.published_chunk(index) else {
-                    break;
-                };
-                let started = tokio::time::Instant::now();
-                self.populate_disk(
-                    fill.node(),
-                    generation,
-                    at,
-                    &block,
-                    started + population_wait,
-                )
-                .await;
-                population_wait = population_wait.saturating_sub(started.elapsed());
-                index += 1;
-            }
-        }
-        if let Some(error) = source_error {
-            return Err(error);
-        }
-        if result.is_some() {
-            self.read_metrics.completed(delivered);
-        }
-        Ok(result)
-    }
-
     async fn admit(&self, size: usize) -> Result<crate::budget::Reservation> {
         match self.data.try_reserve(size) {
             Ok(reservation) => Ok(reservation),
@@ -2608,12 +1138,10 @@ impl Filesystem {
         if bytes.len() > MAX_IO {
             return Err(Error::Fs(libc::EINVAL));
         }
-        if offset
+        let end = offset
             .checked_add(bytes.len() as u64)
-            .is_none_or(|end| end > self.config.part_sizes.max_size())
-        {
-            return Err(Error::Fs(libc::EFBIG));
-        }
+            .filter(|&end| end <= self.config.part_sizes.max_size())
+            .ok_or(Error::Fs(libc::EFBIG))?;
         let node = self.node(ino)?;
         if file_type(node.state.lock().unwrap().mode) != FileType::RegularFile {
             return Err(Error::Fs(libc::EINVAL));
@@ -2625,6 +1153,11 @@ impl Filesystem {
         if ns.is_moving(&state.key) || ns.is_deleting(&state.key) {
             return Err(self.again("write_binding_busy"));
         }
+        let _headroom = if self.metadata.enabled() && !bytes.is_empty() {
+            Some(write::write_headroom(&state, &self.config, end)?)
+        } else {
+            None
+        };
         write::insert_extent(&mut state, offset, block)?;
         ns.track_dirty(node.ino, &state);
         Ok(bytes.len())
@@ -2653,774 +1186,6 @@ impl Filesystem {
         write::prepare_metadata(&self.config, state)
     }
 
-    pub async fn fsync(&self, ino: u64) -> Result<()> {
-        let node = self.node(ino)?;
-        let _gate = node.flush.lock().await;
-        let key = node.state.lock().unwrap().key.clone();
-        let busy = {
-            let ns = self.lock_namespace();
-            ns.is_moving(&key) || ns.is_deleting(&key) || Self::pending_rename(&ns, &key, None)
-        };
-        if busy {
-            return Err(self.again("fsync_binding_busy"));
-        }
-        self.flush_node_locked(&node).await
-    }
-
-    async fn flush_node_locked(&self, node: &Inode) -> Result<()> {
-        self.flush_node_locked_before(node, None).await
-    }
-
-    async fn flush_node_locked_before(
-        &self,
-        node: &Inode,
-        before: Option<&mut write::BeforeMutation<'_>>,
-    ) -> Result<()> {
-        let result = self.commit_node_locked(node, before).await;
-        let mut ns = self.lock_namespace();
-        let state = node.state.lock().unwrap();
-        ns.track_dirty(node.ino, &state);
-        result
-    }
-
-    async fn commit_node_locked(
-        &self,
-        node: &Inode,
-        before: Option<&mut write::BeforeMutation<'_>>,
-    ) -> Result<()> {
-        {
-            let mut state = node.state.lock().unwrap();
-            if state.deleted {
-                return Err(Error::Fs(libc::ENOENT));
-            }
-            // A durability barrier with no pending generation owns no upload
-            // work and must not reclaim the read cache's idle flush capacity.
-            if state.version == state.durable {
-                return Ok(());
-            }
-            if self.config.no_dir_object && file_type(state.mode) == FileType::Directory {
-                state.durable = state.version;
-                return Ok(());
-            }
-        }
-        let flusher = self
-            .flushers
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| Error::Cancelled)?;
-        write::flush_locked_before(
-            &self.store,
-            node,
-            &self.flush_lane,
-            flusher,
-            &self.config,
-            &self.upload_admission,
-            before,
-        )
-        .await
-    }
-
-    pub async fn flush_all(&self) -> Result<()> {
-        self.reconcile_pending_deletes().await?;
-        // Cost follows pending writes, never the clean namespace cardinality.
-        let nodes = self.lock_namespace().dirty_nodes();
-        for node in nodes {
-            self.fsync(node.ino).await?;
-        }
-        Ok(())
-    }
-
-    pub async fn directory_chunk(
-        &self,
-        ino: u64,
-        after: &str,
-        limit: usize,
-    ) -> Result<Vec<DirEntry>> {
-        Ok(self
-            .directory_chunk_inner(ino, after, limit, true, after)
-            .await?
-            .entries)
-    }
-
-    pub async fn directory_remainder(
-        &self,
-        ino: u64,
-        page_after: &str,
-        after: &str,
-        limit: usize,
-    ) -> Result<DirectoryRemainder> {
-        self.directory_chunk_inner(ino, page_after, limit, true, after)
-            .await
-    }
-
-    fn listed_node(
-        &self,
-        ns: &mut Namespace,
-        key: &str,
-        entry: &mut DirectoryMetadata,
-        mut charge: crate::metadata_budget::MetadataCharge,
-    ) -> Result<Arc<Inode>> {
-        let make = |ino| {
-            let key = match entry.key.take().filter(|owner| owner.as_str() == key) {
-                Some(owner) => owner,
-                None => {
-                    crate::metadata_budget::SharedKey::from_admitted(key.to_owned(), &mut charge)?
-                }
-            };
-            let node = Inode::cached_admitted(
-                ino,
-                key,
-                entry.directory,
-                entry.head.take(),
-                entry.last_modified,
-                &self.config,
-                charge,
-            )?;
-            {
-                let mut state = node.state.lock().unwrap();
-                state.metadata_known = entry.known;
-                state.fetched = entry.fetched;
-            }
-            Ok(node)
-        };
-        if let Some(node) = ns.named(key) {
-            let dirty_descendants = entry.directory && ns.has_dirty_descendants(key);
-            let mut state = node.state.lock().unwrap();
-            if !ns.is_moving(key)
-                && !ns.is_deleting(key)
-                && !dirty_descendants
-                && state.can_replace_metadata(entry.fetched)
-            {
-                if entry.known {
-                    state.replace_metadata(make(node.ino)?.state.into_inner().unwrap())?;
-                } else if entry.directory
-                    && state.remote.is_none()
-                    && file_type(state.mode) == FileType::Directory
-                {
-                    // A common prefix validates an implicit directory's presence,
-                    // not authoritative user metadata for a marker object.
-                    state.fetched = entry.fetched;
-                }
-            }
-            drop(state);
-            return Ok(node);
-        }
-        ns.try_install(key, make)
-    }
-
-    async fn directory_chunk_inner(
-        &self,
-        ino: u64,
-        after: &str,
-        limit: usize,
-        resolve_types: bool,
-        resume_after: &str,
-    ) -> Result<DirectoryRemainder> {
-        // Reclaim expired cache owners before admitting any listing metadata,
-        // including on a miss for a different directory/page key.
-        self.directory_pages.run_pending_tasks();
-        let fetched = std::time::Instant::now();
-        let mut snapshot = {
-            let ns = self.lock_namespace();
-            let snapshot = self.directory_snapshot(&ns, ino, resolve_types, fetched)?;
-            if resolve_types
-                && let Some(page) =
-                    self.cached_directory_page(&ns, &snapshot, after, limit, resume_after)
-            {
-                let mut remainder = page.remainder(resume_after)?;
-                remainder.inodes = page
-                    .remaining(resume_after)
-                    .iter()
-                    .map(|entry| ns.get(entry.ino))
-                    .collect::<Result<_>>()?;
-                return Ok(remainder);
-            }
-            snapshot
-        };
-        let mut selected = self
-            .local_directory_entries(&snapshot.prefix, after, limit)
-            .await?;
-        let slurped = if resolve_types && !self.config.stat_cache_ttl.is_zero() && limit > 0 {
-            self.subtree_directory_entries(&snapshot.prefix, after, limit, &mut selected)
-                .await?
-        } else {
-            None
-        };
-        if let Some(fetched) = slurped {
-            snapshot.fetched = fetched;
-        } else {
-            self.remote_directory_entries(&snapshot.prefix, after, limit, fetched, &mut selected)
-                .await?;
-        }
-        // Standard LIST cannot supply a safe concrete fuser type. Resolve only
-        // this bounded page; extended authoritative metadata avoids these HEADs.
-        if resolve_types {
-            self.resolve_directory_types(ino, &mut selected).await?;
-        }
-        let (page, inodes) = self
-            .publish_directory_page(snapshot, after, limit, selected, resolve_types)
-            .await?;
-        let mut remainder = page.remainder(resume_after)?;
-        remainder.inodes = inodes;
-        Ok(remainder)
-    }
-
-    fn directory_snapshot(
-        &self,
-        ns: &Namespace,
-        ino: u64,
-        resolve_types: bool,
-        fetched: std::time::Instant,
-    ) -> Result<DirectorySnapshot> {
-        let node = ns.get(ino)?;
-        let state = node.state.lock().unwrap();
-        if file_type(state.mode) != FileType::Directory {
-            return Err(Error::Fs(libc::ENOTDIR));
-        }
-        if state.deleted {
-            return Err(Error::Fs(libc::ENOENT));
-        }
-        if resolve_types && (ns.is_moving(&state.key) || ns.is_deleting(&state.key)) {
-            return Err(self.again("directory_binding_busy"));
-        }
-        let prefix = if state.key.is_empty() {
-            String::new()
-        } else {
-            format!("{}/", state.key)
-        };
-        let epoch = node.directory_epoch.load(Ordering::Relaxed);
-        drop(state);
-        Ok(DirectorySnapshot {
-            node,
-            prefix,
-            epoch,
-            fetched,
-        })
-    }
-
-    fn cached_directory_page(
-        &self,
-        ns: &Namespace,
-        snapshot: &DirectorySnapshot,
-        after: &str,
-        limit: usize,
-        resume_after: &str,
-    ) -> Option<Arc<DirectoryPage>> {
-        let page =
-            self.directory_pages
-                .get(&(snapshot.node.ino, snapshot.epoch, after.into(), limit))?;
-        (page.fetched.elapsed() < self.config.stat_cache_ttl
-            && page
-                .remaining(resume_after)
-                .iter()
-                .all(|entry| self.directory_entry_fresh(ns, entry)))
-        .then_some(page)
-    }
-
-    fn directory_entry_fresh(&self, ns: &Namespace, entry: &DirEntry) -> bool {
-        // READDIR retains no lookup refs; pressure may have evicted a cached
-        // child's inode or replaced its name/type after this page was recorded.
-        ns.nodes.get(&entry.ino).is_some_and(|node| {
-            let state = node.state.lock().unwrap();
-            !state.deleted
-                && ns.names.get(&state.key) == Some(&entry.ino)
-                && file_type(state.mode) == entry.kind
-                && (state.version > state.durable
-                    || state.fetched.elapsed() < self.config.stat_cache_ttl)
-        })
-    }
-
-    fn fresh_local_directory_entry(
-        &self,
-        ns: &Namespace,
-        name: &str,
-    ) -> Result<Option<DirectoryMetadata>> {
-        let node = ns.named(name).unwrap();
-        let state = node.state.lock().unwrap();
-        if state.deleted {
-            return Ok(None);
-        }
-        let fresh = state.version > state.durable
-            || state.rename_target.is_some()
-            || state.data_key.is_some()
-            || state.fetched.elapsed() < self.config.stat_cache_ttl
-            || file_type(state.mode) == FileType::Directory && ns.has_dirty_descendants(name);
-        if !fresh {
-            return Ok(None);
-        }
-        let charge = self
-            .metadata
-            .charge_with(|| std::mem::size_of::<DirectoryMetadata>() + name.len())?;
-        Ok(Some(DirectoryMetadata {
-            _metadata_charge: charge,
-            directory: file_type(state.mode) == FileType::Directory,
-            head: state.remote.clone(),
-            key: Some(state.key.clone()),
-            last_modified: Some(state.mtime),
-            known: state.metadata_known,
-            fetched: state.fetched,
-        }))
-    }
-
-    async fn local_directory_entries(
-        &self,
-        prefix: &str,
-        after: &str,
-        limit: usize,
-    ) -> Result<DirectorySelection> {
-        let mut selected = DirectorySelection::new();
-        if limit == 0 {
-            return Ok(selected);
-        }
-        let mut cursor = Excluded(format!("{prefix}{after}"));
-        loop {
-            {
-                let ns = self.lock_namespace();
-                // Bound each critical section even when every cached child has
-                // expired. Descendants are skipped by ordered seek, not visited.
-                for _ in 0..128 {
-                    let Some((name, _)) = ns
-                        .names
-                        .range::<str, _>((cursor.as_ref().map(String::as_str), Unbounded))
-                        .next()
-                    else {
-                        return Ok(selected);
-                    };
-                    let Some(relative) = name.strip_prefix(prefix) else {
-                        return Ok(selected);
-                    };
-                    if let Some((directory, _)) = relative.split_once('/') {
-                        // '/' is immediately before '0' in UTF-8 byte ordering.
-                        // Names such as 'a!' and 'a.' have already been visited.
-                        cursor = Included(format!("{prefix}{directory}0"));
-                        continue;
-                    }
-                    cursor = Excluded(name.to_string());
-                    if ns
-                        .tombstones
-                        .get(name.as_str())
-                        .is_none_or(|until| *until <= Instant::now())
-                        && let Some(entry) = self.fresh_local_directory_entry(&ns, name)?
-                    {
-                        selected.insert(relative.into(), entry);
-                        if selected.len() >= limit {
-                            return Ok(selected);
-                        }
-                    }
-                }
-            }
-            tokio::task::yield_now().await;
-        }
-    }
-
-    async fn subtree_directory_entries(
-        &self,
-        prefix: &str,
-        after: &str,
-        limit: usize,
-        selected: &mut DirectorySelection,
-    ) -> Result<Option<Instant>> {
-        let epoch = self.lock_namespace().epoch;
-        let key = (epoch, prefix.to_owned());
-        let cached = self.subtree_pages.get(&key).filter(|page| {
-            page.fetched.elapsed() < self.config.stat_cache_ttl && {
-                let ns = self.lock_namespace();
-                page.objects.iter().all(|(key, _)| {
-                    let Some(relative) = key.strip_prefix(prefix) else {
-                        return true;
-                    };
-                    let name = relative.split('/').next().unwrap_or("");
-                    ns.named(&format!("{prefix}{name}")).is_none_or(|node| {
-                        let state = node.state.lock().unwrap();
-                        state.version > state.durable
-                            || state.fetched.elapsed() < self.config.stat_cache_ttl
-                    })
-                })
-            }
-        });
-        let page = if let Some(page) = cached {
-            page
-        } else {
-            // Go 0.43.9: one flat page at the start of readdir, then ordinary
-            // delimiter pages if that response does not cover this directory.
-            if !after.is_empty() {
-                return Ok(None);
-            }
-            let fetched = Instant::now();
-            let page = self
-                .store
-                .list_after(
-                    "",
-                    None,
-                    None,
-                    (!prefix.is_empty()).then(|| prefix.trim_end_matches('/')),
-                )
-                .await?;
-            if !page.common_prefixes.is_empty() {
-                return Err(Error::InvalidResponse(
-                    "flat listing returned common prefixes".into(),
-                ));
-            }
-            let last = page
-                .objects
-                .iter()
-                .map(|object| object.key.as_str())
-                .max()
-                .unwrap_or("");
-            let charge = self.metadata.charge_with(|| {
-                let index_bytes = page
-                    .objects
-                    .iter()
-                    .map(|object| {
-                        object
-                            .key
-                            .match_indices('/')
-                            .map(|(slash, _)| {
-                                slash
-                                    + 1
-                                    + std::mem::size_of::<(u64, String)>()
-                                    + crate::metadata_budget::LINKS
-                            })
-                            .sum::<usize>()
-                    })
-                    .sum::<usize>()
-                    + prefix.len()
-                    + std::mem::size_of::<SubtreePage>();
-                page.objects.capacity()
-                    * std::mem::size_of::<(crate::metadata_budget::SharedKey, DirectoryMetadata)>()
-                    + index_bytes
-            })?;
-            let mut directories = std::collections::BTreeSet::from([prefix.to_owned()]);
-            'objects: for object in &page.objects {
-                for (slash, _) in object.key.match_indices('/') {
-                    if directories.len() >= crate::backend::extended_list::MAX_PAGE_ENTRIES {
-                        break 'objects;
-                    }
-                    directories.insert(object.key[..=slash].to_owned());
-                }
-            }
-            directories.retain(|directory| {
-                directory.as_str() >= prefix
-                    && (page.next_token.is_none()
-                        || !directory.is_empty()
-                            && format!("{}0", directory.trim_end_matches('/')).as_str() <= last)
-            });
-            let objects = page
-                .objects
-                .into_iter()
-                .map(|object| {
-                    let (mut key, mut entry) = listed_object(object, fetched, &self.metadata)?;
-                    share_listed_owners(&self.lock_namespace(), &mut key, &mut entry);
-                    entry._metadata_charge.resize(self.metadata.estimate(|| {
-                        std::mem::size_of::<DirectoryMetadata>() + crate::metadata_budget::LINKS
-                    }))?;
-                    Ok((key, entry))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let page = Arc::new(SubtreePage {
-                _metadata_charge: charge,
-                fetched,
-                objects,
-            });
-            // Do not publish speculative siblings across a concurrent mutation.
-            if self.lock_namespace().epoch == epoch {
-                for directory in &directories {
-                    self.subtree_pages
-                        .insert((epoch, directory.clone()), page.clone());
-                }
-                self.subtree_pages.run_pending_tasks();
-            }
-            if !directories.contains(prefix) {
-                return Ok(None);
-            }
-            page
-        };
-        let mut remote = DirectorySelection::new();
-        for (key, cached) in &page.objects {
-            let Some(relative) = key.strip_prefix(prefix) else {
-                continue;
-            };
-            let (name, metadata) = if let Some((directory, _)) = relative.split_once('/') {
-                if !direct_directory_name(directory) {
-                    continue;
-                }
-                let marker = format!("{prefix}{directory}/");
-                let metadata = if *key == marker {
-                    cached.try_clone(&self.metadata, key.len())?
-                } else {
-                    DirectoryMetadata {
-                        _metadata_charge: self
-                            .metadata
-                            .charge(std::mem::size_of::<DirectoryMetadata>() + relative.len())?,
-                        directory: true,
-                        head: None,
-                        last_modified: None,
-                        key: None,
-                        known: true,
-                        fetched: page.fetched,
-                    }
-                };
-                (directory, metadata)
-            } else {
-                (relative, cached.try_clone(&self.metadata, key.len())?)
-            };
-            if direct_directory_name(name) && name > after {
-                remote.entry(name.to_owned()).or_insert(metadata);
-            }
-        }
-        let mut ns = self.lock_namespace();
-        for (name, metadata) in remote {
-            if !ns.hidden(&format!("{prefix}{name}")) {
-                selected.entry(name).or_insert(metadata);
-                trim_directory_selection(selected, limit);
-            }
-        }
-        Ok(Some(page.fetched))
-    }
-
-    async fn remote_directory_entries(
-        &self,
-        prefix: &str,
-        after: &str,
-        limit: usize,
-        fetched: std::time::Instant,
-        selected: &mut DirectorySelection,
-    ) -> Result<()> {
-        let mut token = None;
-        let start_after = (!after.is_empty()).then(|| format!("{prefix}{after}"));
-        loop {
-            let page = self
-                .store
-                .list_after(prefix, Some("/"), token.as_deref(), start_after.as_deref())
-                .await?;
-            let (page_last, next_token) =
-                self.select_directory_page(prefix, after, limit, page, fetched, selected)?;
-            if next_token.is_none()
-                || selected.len() == limit
-                    && selected
-                        .last_key_value()
-                        .is_some_and(|(name, _)| *name <= page_last)
-            {
-                break;
-            }
-            token = next_token;
-        }
-        Ok(())
-    }
-
-    fn select_directory_page(
-        &self,
-        prefix: &str,
-        after: &str,
-        limit: usize,
-        page: crate::backend::extended_list::ListPage,
-        fetched: std::time::Instant,
-        selected: &mut DirectorySelection,
-    ) -> Result<(String, Option<String>)> {
-        let mut page_last = String::new();
-        for entry in page
-            .objects
-            .into_iter()
-            .filter(|o| o.key != prefix)
-            .map(|object| {
-                let (mut key, mut entry) = listed_object(object, fetched, &self.metadata)?;
-                share_listed_owners(&self.lock_namespace(), &mut key, &mut entry);
-                Ok((key, entry))
-            })
-            .chain(page.common_prefixes.into_iter().map(|mut p| {
-                let mut charge = self
-                    .metadata
-                    .charge(std::mem::size_of::<DirectoryMetadata>() + 2 * p.len() + 128)?;
-                p.truncate(p.trim_end_matches('/').len());
-                let p = crate::metadata_budget::SharedKey::from_admitted(p, &mut charge)?;
-                Ok((
-                    p.clone(),
-                    DirectoryMetadata {
-                        _metadata_charge: charge,
-                        directory: true,
-                        head: None,
-                        last_modified: None,
-                        key: Some(p),
-                        known: false,
-                        fetched,
-                    },
-                ))
-            }))
-        {
-            let (name, entry) = entry?;
-            let Some(name) = name.strip_prefix(prefix) else {
-                return Err(Error::InvalidResponse("directory prefix escape".into()));
-            };
-            let name = name.trim_end_matches('/');
-            if !direct_directory_name(name) {
-                continue;
-            }
-            page_last = page_last.max(name.into());
-            if name <= after {
-                continue;
-            }
-            let full = child(prefix.trim_end_matches('/'), name)?;
-            if self.lock_namespace().hidden(&full) {
-                continue;
-            }
-            selected.entry(name.into()).or_insert(entry);
-            trim_directory_selection(selected, limit);
-        }
-        Ok((page_last, page.next_token))
-    }
-
-    async fn resolve_directory_types(
-        &self,
-        ino: u64,
-        selected: &mut DirectorySelection,
-    ) -> Result<()> {
-        let mut jobs = FuturesUnordered::new();
-        let mut pending = selected
-            .iter_mut()
-            .filter(|(_, entry)| !entry.directory && !entry.known);
-        let mut next = pending.next();
-        while next.is_some() || !jobs.is_empty() {
-            tokio::select! {
-                completed = jobs.next(), if !jobs.is_empty() => {
-                    completed.expect("admitted metadata job")?;
-                }
-                admitted = self.metadata_permit(), if next.is_some() => {
-                    let permit = admitted?;
-                    let (name, entry) = next.take().expect("selected unknown type");
-                    // Admission precedes creation of each future: concurrent
-                    // pages cannot accumulate per-entry semaphore waiters.
-                    // Borrowed futures drop synchronously on error/cancel.
-                    jobs.push(self.resolve_directory_entry(ino, name, entry, permit));
-                    next = pending.next();
-                }
-            }
-        }
-        Ok(())
-    }
-
-    async fn metadata_permit(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
-        metrics::observe(&self.diagnostics, Stage::MetadataSlots, async {
-            tokio::time::timeout(
-                self.config.http_timeout,
-                self.metadata_slots.clone().acquire_owned(),
-            )
-            .await
-            .map_err(|_| Error::Timeout("directory metadata admission"))?
-            .map_err(|_| Error::Cancelled)
-        })
-        .await
-    }
-
-    async fn resolve_directory_entry(
-        &self,
-        ino: u64,
-        name: &str,
-        entry: &mut DirectoryMetadata,
-        permit: tokio::sync::OwnedSemaphorePermit,
-    ) -> Result<()> {
-        let _permit = permit;
-        let resolved = tokio::time::timeout(self.config.http_timeout, self.lookup(ino, name))
-            .await
-            .map_err(|_| Error::Timeout("directory metadata lookup"))??;
-        let state = resolved.state.lock().unwrap();
-        let charge = self
-            .metadata
-            .charge_with(std::mem::size_of::<DirectoryMetadata>)?;
-        *entry = DirectoryMetadata {
-            _metadata_charge: charge,
-            directory: file_type(state.mode) == FileType::Directory,
-            head: state.remote.clone(),
-            key: Some(state.key.clone()),
-            last_modified: Some(state.mtime),
-            known: state.metadata_known,
-            fetched: state.fetched,
-        };
-        Ok(())
-    }
-
-    async fn publish_directory_page(
-        &self,
-        snapshot: DirectorySnapshot,
-        after: &str,
-        limit: usize,
-        selected: DirectorySelection,
-        resolve_types: bool,
-    ) -> Result<(Arc<DirectoryPage>, Vec<Arc<Inode>>)> {
-        // LIST/type resolution may have outlived previously cached pages.
-        self.directory_pages.run_pending_tasks();
-        let page_charge = self.metadata.charge(
-            std::mem::size_of::<DirectoryPage>()
-                + std::mem::size_of::<(u64, u64, String, usize)>()
-                + after.len()
-                + crate::metadata_budget::LINKS,
-        )?;
-        let ino = snapshot.node.ino;
-        let mut entries = Vec::with_capacity(selected.len());
-        // A pending wire page is not a reclamation victim. The existing
-        // conservative per-entry charge covers this bounded owner vector too.
-        let mut inodes = Vec::with_capacity(selected.len());
-        let deadline = Instant::now() + self.config.request_timeout;
-        for (name, mut entry) in selected {
-            let entry_charge = self
-                .metadata
-                .charge(4 * std::mem::size_of::<DirEntry>() + name.capacity())?;
-            let full = child(snapshot.prefix.trim_end_matches('/'), &name)?;
-            let node = loop {
-                if Instant::now() >= deadline {
-                    return Err(Error::Timeout("directory metadata admission"));
-                }
-                let new_inode = self.lock_namespace().named(&full).is_none();
-                let charge = self
-                    .admit_metadata(
-                        if self.metadata.enabled() {
-                            Inode::metadata_estimate(&full, None)
-                        } else {
-                            0
-                        },
-                        new_inode,
-                    )
-                    .await?;
-                let result = {
-                    let mut ns = self.lock_namespace();
-                    if snapshot.node.directory_epoch.load(Ordering::Relaxed) != snapshot.epoch
-                        || ns.names.get(snapshot.prefix.trim_end_matches('/')) != Some(&ino)
-                    {
-                        return Err(self.again("directory_generation_changed"));
-                    }
-                    self.listed_node(&mut ns, &full, &mut entry, charge)
-                };
-                match result {
-                    Err(Error::Fs(libc::EAGAIN)) => tokio::task::yield_now().await,
-                    other => break other?,
-                }
-            };
-            entries.push(DirEntry {
-                ino: node.ino,
-                name: crate::metadata_budget::MetadataString::new(name, entry_charge),
-                kind: node.attr().kind,
-            });
-            inodes.push(node);
-        }
-        let page = Arc::new(DirectoryPage {
-            metadata_charge: page_charge,
-            fetched: snapshot.fetched,
-            entries,
-        });
-        let ns = self.lock_namespace();
-        if snapshot.node.directory_epoch.load(Ordering::Relaxed) != snapshot.epoch
-            || ns.names.get(snapshot.prefix.trim_end_matches('/')) != Some(&ino)
-        {
-            return Err(self.again("directory_generation_changed"));
-        }
-        if resolve_types && page.fetched.elapsed() < self.config.stat_cache_ttl {
-            self.directory_pages
-                .insert((ino, snapshot.epoch, after.into(), limit), page.clone());
-            self.directory_pages.run_pending_tasks();
-        }
-        Ok((page, inodes))
-    }
-
     pub async fn unlink(&self, parent: u64, name: &str, directory: bool) -> Result<()> {
         self.check_write()?;
         let key = self.child_key(parent, name)?;
@@ -3433,7 +1198,7 @@ impl Filesystem {
         };
         let node = match pending {
             Some(node) => node,
-            None => self.lookup(parent, name).await?,
+            None => self.lookup_inner(parent, name, false).await?,
         };
         if (node.attr().kind == FileType::Directory) != directory {
             return Err(Error::Fs(if directory {
@@ -3446,23 +1211,6 @@ impl Filesystem {
             .await
     }
 
-    /// Resolve owned ambiguous DELETEs before shutdown/retry. The retained name
-    /// binding excludes recreation; only the original inode can complete it.
-    pub async fn reconcile_pending_deletes(&self) -> Result<()> {
-        let pending: Vec<_> = {
-            let ns = self.lock_namespace();
-            ns.pending_deletes
-                .iter()
-                .map(|(key, ino)| Ok((key.clone(), ns.get(*ino)?)))
-                .collect::<Result<_>>()?
-        };
-        for (key, node) in pending {
-            let directory = node.attr().kind == FileType::Directory;
-            self.unlink_node(node, key, directory, None).await?;
-        }
-        Ok(())
-    }
-
     async fn unlink_node(
         &self,
         node: Arc<Inode>,
@@ -3471,9 +1219,18 @@ impl Filesystem {
         parent: Option<(u64, &str)>,
     ) -> Result<()> {
         let _gate = node.flush.lock().await;
-        {
+        let retry = {
             let ns = self.lock_namespace();
             let state = node.state.lock().unwrap();
+            // A sweep is allowed to retry only an outstanding delete. A
+            // definitive rejection may have restored this very same inode.
+            if parent.is_none() && ns.pending_deletes.get(&key) != Some(&node.ino) {
+                return if state.deleted {
+                    Ok(())
+                } else {
+                    Err(self.again("delete_intent_changed"))
+                };
+            }
             if state.deleted
                 || state.key != key
                 || ns.names.get(key.as_str()) != Some(&node.ino)
@@ -3481,7 +1238,8 @@ impl Filesystem {
             {
                 return Err(Error::Fs(libc::ENOENT));
             }
-        }
+            ns.pending_deletes.contains_key(&key)
+        };
         let _reservation = MoveLease::begin_delete(&self.namespace, key.clone(), node.ino)?;
         {
             let ns = self.lock_namespace();
@@ -3497,17 +1255,12 @@ impl Filesystem {
                 }
             }
         }
-        // An emptiness probe publishes no dirent types and holds this prefix's
-        // reservation; it must not recursively look up children through that lease.
-        if directory
-            && !self
-                .directory_chunk_inner(node.ino, "", 1, false, "")
-                .await?
-                .entries
-                .is_empty()
-        {
+        if directory && !self.directory_empty(node.ino, true).await? {
             return Err(Error::Fs(libc::ENOTEMPTY));
         }
+        // A cancelled PUT may already have replaced our conditional base. Use
+        // its receipt under the same flush gate, before recording DELETE intent.
+        write::reconcile_upload(&self.store, &node).await?;
         {
             let mut ns = self.lock_namespace();
             ns.begin_pending_delete(&key, node.ino)?;
@@ -3517,15 +1270,22 @@ impl Filesystem {
         } else {
             key.clone()
         };
-        // Cancellation and ambiguous errors leave a bounded pending record, not
-        // an irreversibly hidden/deleted dirty inode. Retrying unlink reconciles
-        // the idempotent DELETE while recreation and conflicting moves stay out.
-        if let Err(error) = self.store.delete(&remote_key).await {
-            // A modeled rejection is not an ambiguous applied DELETE. Restore
-            // ordinary lookup on authorization/validation failures only.
-            if matches!(&error,Error::Backend{code,..} if matches!(code.as_str(),"AccessDenied"|"InvalidAccessKeyId"|"SignatureDoesNotMatch"|"InvalidArgument"|"InvalidRequest"))
-            {
+        if let Err(error) = self.delete_backing(&node, &remote_key, retry).await {
+            // A rejected retry says nothing about whether the original applied.
+            // Never hand an ambiguous dirty key back to the PUT sweep.
+            let rejected = matches!(&error, Error::Unsupported(_))
+                || matches!(&error, Error::Backend {code,..} if matches!(code.as_str(),
+                    "AccessDenied" | "InvalidAccessKeyId" | "SignatureDoesNotMatch" | "InvalidArgument" | "InvalidRequest"));
+            let stale = matches!(error, Error::Fs(libc::ESTALE));
+            if (!retry && rejected) || stale {
                 let mut ns = self.lock_namespace();
+                let mut state = node.state.lock().unwrap();
+                if stale {
+                    if state.durable != state.version {
+                        return Err(error);
+                    }
+                    state.metadata_known = false;
+                }
                 ns.remove_pending_delete(&key);
                 ns.remove_tombstone(&key);
                 ns.changed(&key);
@@ -3546,6 +1306,32 @@ impl Filesystem {
         Ok(())
     }
 
+    async fn delete_backing(&self, node: &Inode, key: &str, retry: bool) -> Result<()> {
+        let Some(remote) = node.state.lock().unwrap().remote.clone() else {
+            // A local create or implicit directory owns no backend generation.
+            return Ok(());
+        };
+        if matches!(remote.etag.trim(), "" | "*") {
+            return Err(Error::Fs(libc::ESTALE));
+        }
+        if retry {
+            // An earlier attempt may already have applied. Check for absence
+            // or replacement first; If-Match closes the subsequent HEAD race.
+            match self.store.head(key).await {
+                Err(error) if not_found(&error) => return Ok(()),
+                Err(error) => return Err(error),
+                Ok(head) if remote.etag != head.etag || remote.size != head.size => {
+                    return Err(Error::Fs(libc::ESTALE));
+                }
+                Ok(_) => {}
+            }
+        }
+        match self.store.delete_if_match(key, &remote.etag).await {
+            Err(error) if not_found(&error) => Ok(()),
+            result => result,
+        }
+    }
+
     pub async fn rename(
         &self,
         parent: u64,
@@ -3554,7 +1340,7 @@ impl Filesystem {
         newname: &str,
     ) -> Result<()> {
         self.check_write()?;
-        let source = self.lookup(parent, name).await?;
+        let source = self.lookup_inner(parent, name, false).await?;
         let destination = self.child_key(newparent, newname)?;
         let old = source.state.lock().unwrap().key.clone();
         {
@@ -3581,7 +1367,7 @@ impl Filesystem {
         let directory = source.attr().kind == FileType::Directory;
         let retry =
             source.state.lock().unwrap().rename_target.as_deref() == Some(destination.as_str());
-        let target = match self.lookup(newparent, newname).await {
+        let target = match self.lookup_inner(newparent, newname, false).await {
             Ok(target) => {
                 if (target.attr().kind == FileType::Directory) != directory {
                     return Err(Error::Fs(if directory {
@@ -3590,8 +1376,7 @@ impl Filesystem {
                         libc::EISDIR
                     }));
                 }
-                if directory && !retry && !self.directory_chunk(target.ino, "", 1).await?.is_empty()
-                {
+                if directory && !retry && !self.directory_empty(target.ino, false).await? {
                     return Err(Error::Fs(libc::ENOTEMPTY));
                 }
                 Some(target)
@@ -3794,7 +1579,10 @@ impl Filesystem {
             };
             let mut last_drained = None;
             loop {
-                let page = self.store.list(&prefix, None, None).await?;
+                let page = self
+                    .store
+                    .list_page(ListReason::Rename, &prefix, None, None, None)
+                    .await?;
                 if page.objects.is_empty() {
                     break;
                 }

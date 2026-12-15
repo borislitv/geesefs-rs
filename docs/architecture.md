@@ -20,8 +20,10 @@ Linux VFS / FUSE
 
 `src/main.rs` validates foreground configuration, constructs the SDK/runtime,
 mounts fuser, runs periodic dirty-file flushing and optionally writes allocator
-statistics. Startup multipart expiry is prefix-confined and must be explicitly
-disabled for a read-only diagnostic requiring no backend mutation.
+statistics. Read-only mounts skip multipart expiry and reject WRITE before
+copying its payload. The ingress allowance joins the data lane on these mounts.
+On writable mounts expiry is prefix-confined; use `--no-expire-multipart` if
+another client owns cleanup of incomplete uploads in a shared prefix.
 
 `Fuse::spawn` admits at most `max_requests` active jobs. Closing admission returns
 EINTR. Saturation waits on the existing semaphore in the fixed fuser receiver
@@ -69,8 +71,10 @@ A zero/nonzero identity counter requests bounded, detached `inval_entry` batches
 near count pressure. The finite scan excludes active, open, dirty and moving
 owners; names survive notification without retaining inode pins. Application locks
 are released before the potentially blocking notification. Real `FORGET` alone
-releases kernel lookup ownership. This improves the verified nested walk, but
-does not guarantee progress through every over-capacity flat directory.
+releases kernel lookup ownership. Under pressure, short PLUS frames give up to
+eight independently funded notification batches a chance to obtain the parent
+lock between requests. Shutdown joins all batches. A kernel delaying FORGET or
+an independently pinned working set can still exhaust the entry budget.
 
 Clean current attributes and their committed baseline share `CachedMetadata`, an
 immutable sorted slice. Writers prepare a separately admitted copy-on-write
@@ -93,6 +97,17 @@ tombstones and move/delete leases prevent stale responses from resurrecting
 removed or renamed bindings. Pending operations remain retryable rather than
 pretending S3 copy/delete is an atomic POSIX rename.
 
+`src/filesystem/lookup.rs` binds a cold observation to parent, name and epoch.
+Only the live leader owns the charged in-flight entry. Already subscribed
+readers can share a validated presence or absence after rechecking the parent,
+epoch and current binding. With negative caching disabled, a subsequent call
+still probes again. Cancellation publishes no result. Mutations issue independent
+probes and skip an already owned speculative preload. Positive
+and negative publication both check the binding, version, ETag and fetched time.
+An old miss cannot remove a newer inode or install a negative result over it.
+The ETag alone does not version metadata. Unrelated mutations need not invalidate
+a successful HEAD, but absence still requires the namespace epoch to match.
+
 Inode-number resolution uses a private Papaya weak index. A lookup upgrades its
 protected weak reference to an owned `Arc` before leaving the index; no pin spans
 an inode lock or await. Name bindings and canonical strong owners remain under
@@ -107,6 +122,42 @@ reconciles the current generation, preserving newer writes, failed/cancelled
 uploads and renamed descendants. Retiring a deleted identity cannot erase a
 recreated name's dirty owner. Rename pins/rekeys only bound source entries and
 their relevant subtree, rather than locking unrelated cached inodes.
+
+`src/filesystem/writer.rs` drains independent dirty files with at most
+`max_flushers` borrowed futures per sweep. Each commit still takes the inode
+gate and the mount-wide flush permit. One namespace transaction selects pending
+deletes and dirty files, excluding the pending subtrees. A revoked delete intent
+cannot be replayed after waiting for the gate. A local metadata shortage before
+the first mutation gets one serial retry after parallel jobs release their
+temporary credit. Reconciliation errors precede write errors, which retain dirty-key order rather
+than completion order. `src/write.rs` seeks the only possible crossing predecessor
+and edits disjoint extents in place, retaining just the two boundary fragments.
+Read, upload and retry snapshots share the immutable tree and its admission.
+An edit of a pinned generation first funds a private copy. A matching commit
+can release the live tree even if a reader still owns the snapshot. Charging
+this backing separately avoids a full-map admission for every narrow read.
+Read, commit and retry snapshots pay for the snapshot and conditional-read
+descriptor, not the inode's truncate history or negative lookups. With an explicit
+metadata quota a nonempty WRITE temporarily checks space for a serial upload
+alongside the extent edit, including generated attributes, a receipt and ordinary
+HEAD projections. A multipart bootstrap also budgets for the new baseline and
+the larger of append and full-upload fallback. Once the prefix is verified,
+release the request credit and plan the growing tail as one interval. On retry,
+merge ranges lazily from the same immutable tree without a second vector. Rejecting
+an edit early keeps an isolated sparse file readable and flushable. This is not
+a permanent per-file reservation: competing owners, larger responses and later
+metadata changes can still cause ENOMEM at fsync.
+
+Unlink checks any outstanding upload receipt under the flush gate. A local create
+or implicit directory without a backing needs no backend DELETE. Unlink of a
+known object or marker sends its ETag on DELETE. After an ambiguous
+result, first HEAD the key: absence completes the intent, a changed ETag or size
+fails with ESTALE, and a matching observation still requires an atomic If-Match.
+A conflict invalidates clean metadata; an ambiguous dirty key stays pending and
+blocks PUT until reconciled. A rejected retry does not prove that the original
+request failed. This requires a service enforcing conditional DELETE; a matching
+ETag is not a version ID. Shared independent writers, rename races with external
+changes and identical-content replacements are not qualified.
 
 Local directory overlays seek directly between immediate children, skipping
 entire cached subtrees. Expired wide directories yield after at most 128 ordered
@@ -131,6 +182,21 @@ and any moved/deleted cached subtree, preserving fresh pages elsewhere. Epochs
 are read and changed under the namespace lock, independently of refreshed inode
 metadata. In-flight listings validate both epoch and name-to-inode binding before
 publication; move/delete leases invalidate on entry and on every completion path.
+On a cacheable miss, independent cursors for the same inode, epoch, page start
+and limit can share one listing. A subscriber waits once outside the locks, then
+checks the ordinary page cache and pins its own remaining inodes. An expired,
+cancelled or failed listing cannot grant coverage to a waiter. A different page
+or a new epoch can proceed immediately.
+
+`src/filesystem/listing.rs` compares the raw S3 high-water key with the last
+selected FUSE name before stopping. For example, `pkg.rpm` sorts before `pkg/`
+on the wire, but after `pkg` locally. If one continuation page cannot establish
+the order, probe the remaining ambiguous subtrees by exact prefix. Work is
+bounded by the boundary name, not the length of a run of `pkg-*` siblings.
+If the parent alone can be listed or the probe plan cannot be admitted, scan
+the remaining parent pages as needed. Do not infer absence from a denial.
+RMDIR and replacement checks can stop on the first visible child without
+sorting or publishing a child inode.
 
 Cached pages validate every unconsumed child's binding, type and freshness. A
 FUSE frame resumes the same backend page but binary-searches past names already
@@ -153,7 +219,7 @@ that older observation. Later HEAD/commit generations still override older data.
 ## Optional persistent payload tier
 
 The three disk-cache flags enable a private, locked local container through the
-released Foyer Store adapter. Proven-new media initially stays Prepared: funding
+upstream Foyer Store adapter. Proven-new media initially stays Prepared: funding
 and directory ownership are reserved, but no engine or payload file is constructed
 until an eligible validated source fill. Existing media starts best-effort recovery
 eagerly; lazy creation must not discard its inventory. Population funds an exact
@@ -208,12 +274,13 @@ All three lanes are carved from the requested payload limit:
 
 | Lane | Capacity | Purpose |
 | --- | --- | --- |
-| ingress | `max(total / 16, 1 MiB)` | Bounded callback input and read replies |
+| ingress | RO: zero; RW: `max(total / 16, 1 MiB)` | Bounded WRITE callback input |
 | flush | `2 * 5 MiB` | Reserved materialization/upload progress under dirty pressure |
 | data | `total - ingress - flush` | Persistent-tier funding, dirty extents and active/pinned payload |
 
 A 64 MiB configuration therefore provides 50 MiB data, 4 MiB ingress and 10 MiB
-flush. `effective_budgets()` reports these owner capacities and usage. No loan,
+flush on RW, or 54 MiB data, zero ingress and 10 MiB flush on RO.
+`effective_budgets()` reports these owner capacities and usage. No loan,
 revocation, cache-publication notification or upload/lending activity guard remains.
 Under data pressure, flush dirty data through the independent reserve and wait on
 the existing FIFO semaphore with a finite deadline. Cancellation drops the waiter
@@ -222,6 +289,12 @@ or cgroup memory bounds**. Metadata, SDK/runtime, allocator retention, clients a
 kernel caches require separate measurement.
 
 ## Reads, generations and cache
+
+`src/filesystem/reader.rs` executes the required and optional ranges selected by
+`read::ReadPlan`; `src/filesystem/disk.rs` owns eligibility, startup and L2 jobs.
+The SDK adapter rejects a response ETag contradicting If-Match before exposing
+body bytes. A missing ETag still requires the conditional request, exact length
+and Content-Range validation.
 
 `src/read.rs` derives a generation from local version and remote ETag. Overlapping
 fills of that generation share a bounded interval/watch notification; disjoint
@@ -314,9 +387,9 @@ barriers, cancellation and writer recovery. Real HTTP and mounted fixtures cover
 the wiring that memory-store tests cannot prove. CI library checks, representative
 benchmarks and actual-service compatibility are distinct gates.
 
-Default release builds use jemalloc and ThinLTO with one codegen unit. The
-`system-allocator` feature is an explicit alternative with differently scoped
-counters. RSS, live allocator use and cgroup file/kernel memory are not
+Release builds use the system allocator and ThinLTO with one codegen unit. The
+`system-allocator` feature remains a compatibility alias. Requested allocation
+bytes, RSS and cgroup file/kernel memory are not
 interchangeable. Current measured losses and remaining compatibility work are
 recorded in [next work](next-work.md); removing retained clean payload is an
 ownership change, not proof of whole-filesystem speed or memory acceptance.

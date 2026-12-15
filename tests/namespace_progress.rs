@@ -2,7 +2,10 @@
 mod support;
 
 use geesefs_rs::filesystem::Filesystem;
-use std::{sync::mpsc, time::Duration};
+use std::{
+    sync::{atomic::Ordering, mpsc},
+    time::Duration,
+};
 use support::MemoryStore;
 
 fn runtime() -> tokio::runtime::Runtime {
@@ -115,6 +118,220 @@ fn rw_rename_ignores_unrelated_clean_inode_state() {
     assert_eq!(store.bytes("destination"), b"moved bytes");
     assert_eq!(store.bytes("unrelated"), b"untouched");
     assert!(!store.objects.lock().unwrap().contains_key("source"));
+}
+
+#[tokio::test]
+async fn stalled_put_keeps_an_independent_flush_lane_available() {
+    let store = MemoryStore::new();
+    let mut config = MemoryStore::config(32);
+    config.max_flushers = 2;
+    let fs = Filesystem::new(config, store.clone()).unwrap();
+    for key in ["a", "b"] {
+        store.seed(key, b"old");
+        let node = fs.lookup(1, key).await.unwrap();
+        fs.write(node.ino, 0, b"new").await.unwrap();
+    }
+    let (seen, release) = store.pause_put();
+    let flush = tokio::spawn(async move { fs.flush_all().await });
+    tokio::time::timeout(Duration::from_secs(3), seen)
+        .await
+        .unwrap()
+        .unwrap();
+    let progressed = tokio::time::timeout(Duration::from_secs(2), async {
+        while store.bytes("b") == b"old" {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    release.send(()).unwrap();
+    flush.await.unwrap().unwrap();
+    assert!(progressed.is_ok());
+    assert_eq!(store.bytes("a"), b"new");
+    assert_eq!(store.bytes("b"), b"new");
+}
+
+#[tokio::test]
+async fn sweep_cannot_retry_a_rejected_unlink_or_ack_unwritten_bytes() {
+    use futures_util::FutureExt;
+
+    let store = MemoryStore::new();
+    store.seed("file", b"old");
+    let fs = store.filesystem(32);
+    let file = fs.lookup(1, "file").await.unwrap();
+    fs.write(file.ino, 0, b"new").await.unwrap();
+    let (seen, release) = store.pause_delete(false);
+    store.fail_delete.store(true, Ordering::SeqCst);
+    let mut unlink = Box::pin(fs.unlink(1, "file", false));
+    assert!(unlink.as_mut().now_or_never().is_none());
+    seen.await.unwrap();
+    let mut sweep = Box::pin(fs.flush_all());
+    assert!(sweep.as_mut().now_or_never().is_none());
+    release.send(()).unwrap();
+    assert!(unlink.await.is_err());
+    store.fail_delete.store(false, Ordering::SeqCst);
+    let result = sweep.await;
+    assert_eq!(store.delete_calls.load(Ordering::SeqCst), 1);
+    if result.is_ok() {
+        assert_eq!(store.bytes("file"), b"new");
+    } else {
+        assert!(matches!(
+            result,
+            Err(geesefs_rs::error::Error::Fs(libc::EAGAIN))
+        ));
+    }
+    fs.flush_all().await.unwrap();
+    assert_eq!(store.bytes("file"), b"new");
+}
+
+#[tokio::test]
+async fn sweep_rechecks_later_delete_after_an_earlier_gate_completes() {
+    use futures_util::FutureExt;
+
+    let store = MemoryStore::new();
+    store.seed("a", b"old");
+    store.seed("b", b"old");
+    let fs = store.filesystem(32);
+    let b = fs.lookup(1, "b").await.unwrap();
+    let (a_applied, release_a) = store.pause_delete(true);
+    let mut first = Box::pin(fs.unlink(1, "a", false));
+    assert!(first.as_mut().now_or_never().is_none());
+    a_applied.await.unwrap();
+    let (b_started, release_b) = store.pause_delete(false);
+    let mut second = Box::pin(fs.unlink(1, "b", false));
+    assert!(second.as_mut().now_or_never().is_none());
+    b_started.await.unwrap();
+    let mut sweep = Box::pin(fs.flush_all());
+    assert!(sweep.as_mut().now_or_never().is_none());
+    store.fail_delete.store(true, Ordering::SeqCst);
+    release_b.send(()).unwrap();
+    assert!(second.await.is_err());
+    store.fail_delete.store(false, Ordering::SeqCst);
+    fs.write(b.ino, 0, b"new").await.unwrap();
+    fs.fsync(b.ino).await.unwrap();
+    release_a.send(()).unwrap();
+    first.await.unwrap();
+    assert!(sweep.await.is_err());
+    assert_eq!(store.delete_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(store.bytes("b"), b"new");
+}
+
+#[tokio::test]
+async fn unlink_of_a_local_create_never_deletes_an_unobserved_object() {
+    let store = MemoryStore::new();
+    let fs = store.filesystem(32);
+    let file = fs
+        .create(1, "file", libc::S_IFREG | 0o600, None, 0)
+        .await
+        .unwrap();
+    fs.write(file.ino, 0, b"local").await.unwrap();
+    store.seed("file", b"external");
+    fs.unlink(1, "file", false).await.unwrap();
+    fs.shutdown().await.unwrap();
+    assert_eq!(store.delete_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(store.put_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(store.bytes("file"), b"external");
+}
+
+#[tokio::test]
+async fn clean_unlink_conflict_releases_the_intent_and_refreshes_the_binding() {
+    use geesefs_rs::error::Error;
+    let store = MemoryStore::new();
+    store.seed("file", b"old");
+    let mut config = MemoryStore::config(32);
+    config.stat_cache_ttl = Duration::from_secs(60);
+    let fs = Filesystem::new(config, store.clone()).unwrap();
+    let old = fs.lookup(1, "file").await.unwrap();
+    store.seed("file", b"replacement");
+    assert!(matches!(
+        fs.unlink(1, "file", false).await,
+        Err(Error::Fs(libc::ESTALE))
+    ));
+    let current = fs.lookup(1, "file").await.unwrap();
+    assert_eq!(current.ino, old.ino);
+    assert_eq!(
+        fs.read(current.ino, 0, 100).await.unwrap().as_slice(),
+        b"replacement"
+    );
+    fs.shutdown().await.unwrap();
+    assert_eq!(store.delete_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(store.bytes("file"), b"replacement");
+}
+
+#[tokio::test]
+async fn ambiguous_unlink_never_replays_over_a_replacement() {
+    use geesefs_rs::error::Error;
+
+    for during_retry in [false, true] {
+        let store = MemoryStore::new();
+        store.seed("file", b"old");
+        let fs = store.filesystem(32);
+        let file = fs.lookup(1, "file").await.unwrap();
+        fs.write(file.ino, 0, b"dirty").await.unwrap();
+        store.retain_deleted.store(during_retry, Ordering::SeqCst);
+        store
+            .delete_applied_error_once
+            .store(true, Ordering::SeqCst);
+        assert!(fs.unlink(1, "file", false).await.is_err());
+        store.retain_deleted.store(false, Ordering::SeqCst);
+        let outcome = if during_retry {
+            let (started, release) = store.pause_delete(false);
+            let sweep = tokio::spawn({
+                let fs = fs.clone();
+                async move { fs.flush_all().await }
+            });
+            tokio::time::timeout(Duration::from_secs(5), started)
+                .await
+                .unwrap()
+                .unwrap();
+            store.seed("file", b"new");
+            release.send(()).unwrap();
+            sweep.await.unwrap()
+        } else {
+            store.seed("file", b"new");
+            fs.flush_all().await
+        };
+        assert!(matches!(outcome, Err(Error::Fs(libc::ESTALE))));
+        assert!(fs.unlink(1, "file", false).await.is_err());
+        assert!(fs.shutdown().await.is_err());
+        assert_eq!(store.bytes("file"), b"new");
+        assert_eq!(store.put_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            store.delete_calls.load(Ordering::SeqCst),
+            1 + usize::from(during_retry)
+        );
+        let state = file.state.lock().unwrap();
+        assert!(state.version > state.durable && !state.extents.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn ambiguous_delete_does_not_starve_or_resurrect_dirty_files() {
+    let store = MemoryStore::new();
+    let fs = store.filesystem(32);
+    for key in ["gone", "other"] {
+        store.seed(key, b"old");
+        let node = fs.lookup(1, key).await.unwrap();
+        fs.write(node.ino, 0, b"new").await.unwrap();
+    }
+    // The failed first attempt leaves the old generation in place. Otherwise
+    // the retry would confirm absence without issuing another DELETE.
+    store.retain_deleted.store(true, Ordering::SeqCst);
+    store
+        .delete_applied_error_once
+        .store(true, Ordering::SeqCst);
+    assert!(fs.unlink(1, "gone", false).await.is_err());
+    store.retain_deleted.store(false, Ordering::SeqCst);
+    store
+        .delete_applied_error_once
+        .store(true, Ordering::SeqCst);
+    assert!(matches!(
+        fs.flush_all().await,
+        Err(geesefs_rs::error::Error::Timeout(_))
+    ));
+    assert_eq!(store.bytes("other"), b"new");
+    assert!(!store.objects.lock().unwrap().contains_key("gone"));
+    fs.shutdown().await.unwrap();
+    assert_eq!(store.put_calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

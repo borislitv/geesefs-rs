@@ -232,6 +232,40 @@ async fn timed_out_funded_read_keeps_bookkeeping_and_output_until_io_finishes() 
 }
 
 #[tokio::test]
+async fn already_admitted_records_share_one_engine_fence_and_retain_separate_results() {
+    use std::sync::atomic::Ordering;
+    let dir = support::directory();
+    let resources = Budget::new(32 * MIB).unwrap();
+    let gate = support::EngineGate::new();
+    let cache = support::gated(dir.path(), &resources, gate.clone()).await;
+    let before = gate.waits.load(Ordering::SeqCst);
+    // No yield on this current-thread runtime: all records arrive before enqueue.
+    for (offset, data) in [(0, b"one"), (3, b"two"), (6, b"end")] {
+        assert_eq!(
+            cache.try_demote(key(offset, 3), block(data)),
+            Demotion::Admitted
+        );
+    }
+    cache.drain(DEADLINE).await.unwrap();
+    let waits = gate.waits.load(Ordering::SeqCst) - before;
+    assert_eq!(cache.stats().spill_operations.count, 3);
+    assert_eq!(cache.stats().active_spill_jobs, 0);
+    for (offset, data) in [(0, b"one"), (3, b"two"), (6, b"end")] {
+        let output = Budget::new(3).unwrap();
+        assert_eq!(
+            cache
+                .read_block(&key(offset, 3), &output)
+                .await
+                .unwrap()
+                .as_slice(),
+            data
+        );
+    }
+    cache.close(DEADLINE).await.unwrap();
+    assert_eq!(waits, 2, "one shared fence plus the explicit drain");
+}
+
+#[tokio::test]
 async fn adapter_observations_follow_queued_spill_and_completed_reads() {
     use std::{os::unix::fs::MetadataExt, time::Instant};
     let dir = support::directory();
@@ -500,6 +534,10 @@ fn nominal_index_reservation_scales_with_capacity_without_a_hidden_slot_ceiling(
     assert!(Funding::derive(2_199_023_255_552, 1024 * MIB).is_err());
 }
 
+// The v0.1.24 allowance plus 24 additional 4 KiB scanner pages.
+#[cfg(target_pointer_width = "64")]
+const LARGE_CACHE_FUNDING: usize = 4_431_951_488;
+
 #[test]
 #[cfg(target_pointer_width = "64")]
 fn large_cache_funding_owns_more_than_one_semaphore_request_without_allocating_media() {
@@ -510,7 +548,7 @@ fn large_cache_funding_owns_more_than_one_semaphore_request_without_allocating_m
     let funded = prepared
         .fund(&resources)
         .expect("the data lane funds the complete 1.5-TB index");
-    assert_eq!(resources.used(), 4_431_853_184);
+    assert_eq!(resources.used(), LARGE_CACHE_FUNDING);
     assert_eq!(status.state(), State::Prepared);
     assert!(!dir.path().join("payload-upstream-v1.cache").exists());
     funded.close();
@@ -547,7 +585,7 @@ fn large_cache_funding_rolls_back_partial_admission_when_other_owners_exhaust_th
         .unwrap()
         .fund(&resources)
         .unwrap();
-    assert_eq!(resources.used(), 4_431_853_184);
+    assert_eq!(resources.used(), LARGE_CACHE_FUNDING);
     funded.close();
     assert_eq!(resources.used(), 0);
 }

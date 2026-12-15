@@ -8,6 +8,12 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 PUBLIC_REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
+# TODO: remove this exception when switching back to a release with foyer-rs/foyer#1296.
+FOYER_REV = "66753449513d2292e702f0ad66dea2b173a52702"
+FOYER_SOURCE = f"git+https://github.com/foyer-rs/foyer?rev={FOYER_REV}#{FOYER_REV}"
+FOYER_PACKAGES = {
+    "foyer", "foyer-common", "foyer-memory", "foyer-opendal", "foyer-storage", "foyer-tokio",
+}
 
 
 def violations(metadata, manifest, root=ROOT):
@@ -20,7 +26,7 @@ def violations(metadata, manifest, root=ROOT):
         if package["id"] in members:
             if Path(package["manifest_path"]).resolve() != root / "Cargo.toml":
                 errors.append(f"unexpected workspace source: {name}")
-        elif package.get("source") != PUBLIC_REGISTRY:
+        elif package.get("source") != (FOYER_SOURCE if name in FOYER_PACKAGES else PUBLIC_REGISTRY):
             errors.append(f"non-public dependency source: {name}")
         if not (package.get("license") or package.get("license_file")):
             errors.append(f"missing license declaration: {name}")
@@ -35,7 +41,7 @@ def main():
     )
     metadata = json.loads(result.stdout)
     errors = violations(metadata, manifest)
-    print(json.dumps({"packages": len(metadata["packages"]), "errors": errors}, indent=2))
+    print(json.dumps({"packages": len(metadata["packages"]), "foyer": FOYER_SOURCE, "errors": errors}, indent=2))
     return bool(errors)
 
 

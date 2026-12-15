@@ -1,27 +1,11 @@
-#[cfg(not(feature = "system-allocator"))]
-pub fn allocation_stats() -> serde_json::Value {
-    use tikv_jemalloc_ctl::{epoch, stats};
-    let available = epoch::advance().is_ok();
-    serde_json::json!({
-        "allocator": "jemalloc",
-        "allocated_bytes": available.then(|| stats::allocated::read().ok()).flatten(),
-        "allocated_bytes_scope": "jemalloc allocated size classes; excludes retained/free pages and external allocators",
-        "allocation_counters": serde_json::Value::Null,
-        "allocator_page_stats": if available { serde_json::json!({
-            "provider": "tikv-jemalloc-ctl 0.7.0",
-            "scope": "allocator page gauges, not process RSS; retained virtual mappings are not physical memory",
-            "active_bytes": stats::active::read().ok(),
-            "resident_bytes": stats::resident::read().ok(),
-            "mapped_bytes": stats::mapped::read().ok(),
-            "retained_virtual_bytes": stats::retained::read().ok(),
-            "metadata_bytes": stats::metadata::read().ok(),
-        }) } else { serde_json::Value::Null },
-    })
-}
-
-#[cfg(feature = "system-allocator")]
+/// Global byte accounting requires the executable to register
+/// `stats_alloc::INSTRUMENTED_SYSTEM` as its global allocator, as the daemon does.
+/// An untouched provider cannot measure this process; never export a synthetic zero.
 pub fn allocation_stats() -> serde_json::Value {
     let stats = stats_alloc::INSTRUMENTED_SYSTEM.stats();
+    if stats.allocations == 0 {
+        return serde_json::Value::Null;
+    }
     serde_json::json!({
         "allocator": "system",
         "allocated_bytes": stats.bytes_allocated.checked_sub(stats.bytes_deallocated),

@@ -53,11 +53,10 @@ fn region_boundaries() {
 
 #[test]
 fn larger_regions_reduce_funding_and_fund_without_allocating_media() {
-    // With 16 MiB regions these capacities needed 9,437,003,520 and
-    // 29,472,002,944 bytes respectively, including per-region allowances.
+    // Include 32 simultaneous scanner pages even on a large device.
     for (capacity, regions, required) in [
-        (TARGET, 95_338, 9_411_073_280),
-        (TEN_TB, 149_011, 29_350_410_368),
+        (TARGET, 95_338, 9_411_171_584),
+        (TEN_TB, 149_011, 29_350_508_672),
     ] {
         let funding = Funding::derive(capacity, usize::MAX).unwrap();
         assert_eq!(funding.capacity / funding.region_bytes, regions);

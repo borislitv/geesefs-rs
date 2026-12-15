@@ -15,6 +15,7 @@ pub struct InsecureTransport(reqwest::Client);
 impl InsecureTransport {
     pub fn new(timeout: std::time::Duration) -> Result<Self> {
         reqwest::Client::builder()
+            .tls_built_in_root_certs(false)
             .danger_accept_invalid_certs(true)
             .timeout(timeout)
             .connect_timeout(timeout)

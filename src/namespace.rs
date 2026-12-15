@@ -11,12 +11,18 @@ use std::{
 
 pub(crate) type InodeIndex = papaya::HashMap<u64, Weak<Inode>>;
 
+// Reuse small tables across bursts, but don't pin a large empty hash table
+// for the rest of the mount. The limit governs retention, not entry admission.
+const TOMBSTONE_REUSE_LIMIT: usize = 4096;
+
 pub struct Namespace {
     pub nodes: BTreeMap<u64, Arc<Inode>>,
     pub(crate) inodes: Arc<InodeIndex>,
     dirty: BTreeMap<crate::metadata_budget::SharedKey, u64>,
     pub names: BTreeMap<crate::metadata_budget::SharedKey, u64>,
-    pub tombstones: BTreeMap<String, Instant>,
+    // Fixed lifetime: insertion order is also expiry order. Never promote on lookup.
+    tombstones: lru::LruCache<String, Instant>,
+    release_empty_tombstones: bool,
     pub epoch: u64,
     pub moving: BTreeSet<String>,
     /// Two prefixes per pending live inode, retained across failed move attempts.
@@ -65,7 +71,8 @@ impl Namespace {
             inodes,
             dirty: BTreeMap::new(),
             names: BTreeMap::from([(root_key, 1)]),
-            tombstones: BTreeMap::new(),
+            tombstones: lru::LruCache::unbounded(),
+            release_empty_tombstones: false,
             epoch: 0,
             moving: BTreeSet::new(),
             pending_moves: BTreeMap::new(),
@@ -135,7 +142,7 @@ impl Namespace {
     pub(crate) fn reserve_tombstone(&mut self, key: &str) -> Result<MetadataCharge> {
         self.hidden(key);
         if self.tombstones.len() + self.moving.len() >= self.limit
-            && !self.tombstones.contains_key(key)
+            && !self.tombstones.contains(key)
             && !self.moving.contains(key)
         {
             return Err(Error::Fs(libc::ENOMEM));
@@ -149,15 +156,13 @@ impl Namespace {
         key: &str,
         mut credit: MetadataCharge,
     ) -> Result<()> {
-        if !self.tombstones.contains_key(key) {
+        if !self.tombstones.contains(key) {
             self.operation_charge.ensure_from(
                 self.operation_charge.bytes() + Self::operation_bytes(key),
                 &mut credit,
             )?;
         }
-        self.tombstones
-            .insert(key.to_owned(), Instant::now() + Duration::from_secs(60));
-        self.changed(key);
+        self.mark_hidden(key);
         Ok(())
     }
 
@@ -221,26 +226,52 @@ impl Namespace {
         self.dirty.remove(key);
     }
 
-    pub(crate) fn dirty_nodes(&self) -> Vec<Arc<Inode>> {
+    pub(crate) fn flush_candidates(&self) -> Vec<Arc<Inode>> {
         self.dirty
-            .values()
-            .map(|ino| self.nodes[ino].clone())
+            .iter()
+            .filter(|(key, _)| !self.is_deleting(key))
+            .map(|(_, ino)| self.nodes[ino].clone())
             .collect()
     }
 
+    fn mark_hidden(&mut self, key: &str) {
+        self.tombstones
+            .put(key.to_owned(), Instant::now() + Duration::from_secs(60));
+        self.release_empty_tombstones |= self.tombstones.len() > TOMBSTONE_REUSE_LIMIT;
+        self.changed(key);
+    }
+
+    fn release_tombstones(&mut self, bytes: usize) {
+        self.release_operations(bytes);
+        if self.release_empty_tombstones && self.tombstones.is_empty() {
+            self.tombstones = lru::LruCache::unbounded();
+            self.release_empty_tombstones = false;
+        }
+    }
+
+    pub(crate) fn is_hidden(&self, key: &str) -> bool {
+        self.tombstones
+            .peek(key)
+            .is_some_and(|until| *until > Instant::now())
+    }
+
     pub fn hidden(&mut self, key: &str) -> bool {
+        if self.tombstones.is_empty() {
+            return false;
+        }
         let now = Instant::now();
         let mut released = 0;
-        self.tombstones.retain(|key, until| {
+        while let Some((oldest, until)) = self.tombstones.peek_lru() {
             if *until > now {
-                true
-            } else {
-                released += Self::operation_bytes(key);
-                false
+                break;
             }
-        });
-        self.release_operations(released);
-        self.tombstones.contains_key(key)
+            released += Self::operation_bytes(oldest);
+            self.tombstones.pop_lru();
+        }
+        if released > 0 {
+            self.release_tombstones(released);
+        }
+        self.tombstones.contains(key)
     }
 
     fn operation_bytes(key: &str) -> usize {
@@ -259,26 +290,24 @@ impl Namespace {
     }
 
     pub(crate) fn remove_tombstone(&mut self, key: &str) {
-        if self.tombstones.remove(key).is_some() {
-            self.release_operations(Self::operation_bytes(key));
+        if self.tombstones.pop(key).is_some() {
+            self.release_tombstones(Self::operation_bytes(key));
         }
     }
 
     pub(crate) fn begin_pending_delete(&mut self, key: &str, ino: u64) -> Result<()> {
         self.hidden(key);
         if self.tombstones.len() + self.moving.len() >= self.limit
-            && !self.tombstones.contains_key(key)
+            && !self.tombstones.contains(key)
             && !self.moving.contains(key)
         {
             return Err(Error::Fs(libc::ENOMEM));
         }
-        let slots = usize::from(!self.tombstones.contains_key(key))
+        let slots = usize::from(!self.tombstones.contains(key))
             + usize::from(!self.pending_deletes.contains_key(key));
         self.reserve_operations(slots * Self::operation_bytes(key))?;
-        self.tombstones
-            .insert(key.into(), Instant::now() + Duration::from_secs(60));
+        self.mark_hidden(key);
         self.pending_deletes.insert(key.into(), ino);
-        self.changed(key);
         Ok(())
     }
 
@@ -309,17 +338,15 @@ impl Namespace {
     pub fn tombstone(&mut self, key: &str) -> Result<()> {
         self.hidden(key);
         if self.tombstones.len() + self.moving.len() >= self.limit
-            && !self.tombstones.contains_key(key)
+            && !self.tombstones.contains(key)
             && !self.moving.contains(key)
         {
             return Err(Error::Fs(libc::ENOMEM));
         }
-        if !self.tombstones.contains_key(key) {
+        if !self.tombstones.contains(key) {
             self.reserve_operations(Self::operation_bytes(key))?;
         }
-        self.tombstones
-            .insert(key.to_owned(), Instant::now() + Duration::from_secs(60));
-        self.changed(key);
+        self.mark_hidden(key);
         Ok(())
     }
 
@@ -334,6 +361,22 @@ impl Namespace {
         std::iter::successors(Some(key), |key| {
             key.rsplit_once('/').map(|(parent, _)| parent)
         })
+    }
+
+    fn pending_overlap(
+        index: &BTreeMap<String, u64>,
+        key: &str,
+        prefix: &str,
+        except: Option<u64>,
+    ) -> bool {
+        Self::ancestors(key).any(|name| index.get(name).is_some_and(|ino| Some(*ino) != except))
+            || index
+                .range::<str, _>((
+                    std::ops::Bound::Included(prefix),
+                    std::ops::Bound::Unbounded,
+                ))
+                .take_while(|(name, _)| name.starts_with(prefix))
+                .any(|(_, ino)| Some(*ino) != except)
     }
 
     pub fn install(&mut self, key: &str, make: impl FnOnce(u64) -> Inode) -> Result<Arc<Inode>> {
@@ -541,23 +584,16 @@ impl<'a> MoveLease<'a> {
     ) -> Result<Self> {
         let mut ns = namespace.lock().unwrap();
         if keys.iter().any(|key| {
+            let prefix = format!("{key}/");
             ns.is_moving(key)
                 || delete_owner.is_some()
-                    && ns.pending_moves.keys().any(|other| {
-                        key == other
-                            || key.starts_with(&format!("{other}/"))
-                            || other.starts_with(&format!("{key}/"))
-                    })
-                || ns.pending_deletes.iter().any(|(other, ino)| {
-                    Some(*ino) != delete_owner
-                        && (key == other
-                            || key.starts_with(&format!("{other}/"))
-                            || other.starts_with(&format!("{key}/")))
-                })
+                    && Namespace::pending_overlap(&ns.pending_moves, key, &prefix, None)
+                || Namespace::pending_overlap(&ns.pending_deletes, key, &prefix, delete_owner)
                 || ns
                     .moving
-                    .iter()
-                    .any(|other| other.starts_with(&format!("{key}/")))
+                    .range(prefix.clone()..)
+                    .next()
+                    .is_some_and(|other| other.starts_with(&prefix))
         }) {
             return Err(Error::Fs(libc::EBUSY));
         }
@@ -598,8 +634,12 @@ impl Drop for MoveLease<'_> {
     }
 }
 
+pub(crate) fn valid_component(name: &str) -> bool {
+    !name.is_empty() && !matches!(name, "." | "..") && !name.contains(['/', '\0'])
+}
+
 pub fn child(parent: &str, name: &str) -> Result<String> {
-    if name.is_empty() || matches!(name, "." | "..") || name.contains('/') || name.contains('\0') {
+    if !valid_component(name) {
         return Err(Error::Fs(libc::EINVAL));
     }
     Ok(if parent.is_empty() {

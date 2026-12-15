@@ -1,11 +1,82 @@
 # Dependency decisions
 
 Use public maintained crates and supported APIs before custom infrastructure.
-Cargo.lock pins exact public registry packages and the explicitly authorized
-public Foyer correction below; no internal code is copied,
-translated, vendored or linked. This package forbids unsafe code in every target.
+Cargo.lock pins exact public registry packages and one official Foyer Git revision.
+No internal code is copied, translated, vendored or linked. This package forbids
+unsafe code in every target.
 License declarations are checked; the complete binary-distribution notice audit
 remains outstanding. See LICENSE and NOTICE for source attribution.
+
+## Upstream Foyer recovery — 2026-12-15
+
+Pin both `foyer` and test dependency `foyer-storage` to official `main` at
+[`66753449513d2292e702f0ad66dea2b173a52702`](https://github.com/foyer-rs/foyer/tree/66753449513d2292e702f0ad66dea2b173a52702)
+(Apache-2.0, Rust 1.100.0). The manifests still say 0.22.6, but the
+[published tag](https://github.com/foyer-rs/foyer/releases/tag/v0.22.6) predates
+[#1296](https://github.com/foyer-rs/foyer/pull/1296), merged at
+`4e5ca058d3552d963cdc47289094bdd118ea4584`. Use the full source ID in build
+provenance. The locked source audit admits only `foyer`, `foyer-common`,
+`foyer-memory`, `foyer-storage`, `foyer-tokio` and optional `foyer-opendal`
+at that URL, requested revision and resolved commit. OpenDAL is in the lockfile;
+the application uses the block engine. All other dependencies, including
+`foyer-intrusive-collections`, must use crates.io.
+
+The [recovery path](https://github.com/foyer-rs/foyer/blob/66753449513d2292e702f0ad66dea2b173a52702/foyer-storage/src/engine/block/recover.rs)
+orders scan results before installing batches directly into the native index.
+The new shard mapping is internal: it partitions the existing key hashes, not
+the media. Keep `Compression::None`, the default key hasher, 4 KiB blob indexes,
+existing region boundaries, full-key validation and both checksums. The test
+engine now delegates `statistics()` and verifies the block engine's optional
+`device()`; the application keeps using `Store::statistics()`.
+
+**TODO:** return both dependencies to an exact crates.io release containing
+foyer-rs/foyer#1296 after bidirectional reopen, reinsertion and progress checks.
+Remove the Git audit exception in the same change. No fork, path patch or floating branch.
+
+## Registry and runtime simplification — 2026-12-14
+
+Use the platform allocator and the existing [stats_alloc 0.1.10](https://docs.rs/stats_alloc/0.1.10/)
+(MIT) instrumentation for all builds. Unprefixed jemallocator 0.5.4 also comes from
+TiKV. Requested bytes exclude retention and native allocations; remove the TiKV
+bindings and their page gauges rather than approximating unavailable values.
+Keep `system-allocator` as a build-compatible no-op.
+
+The [S3 SDK 1.155.0](https://docs.rs/crate/aws-sdk-s3/1.155.0/features) default HTTPS
+client already selects Smithy's Rustls/AWS-LC connector. Its separate `rustls`
+feature brings in legacy Hyper 0.14; no caller selects that connector.
+For signed S3 extensions use the existing [reqwest 0.12.28](https://docs.rs/reqwest/0.12.28/reqwest/struct.ClientBuilder.html#method.tls_built_in_native_certs)
+(MIT OR Apache-2.0) with the same native roots as Smithy. WebPKI-only trust
+rejected a private CA accepted by SDK HEAD. Disable bundled roots on this path
+so a custom CA bundle is not silently augmented. Keep the separate IAM client
+on its original bundled roots. No custom verifier or new certificate parser.
+
+Use the SDK's [DeleteObject If-Match](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-deletes.html)
+when unlinking known backing objects. Checking HEAD alone leaves a race between
+observation and mutation. The S3 service must enforce the condition, including
+on SDK retries. The [Yandex API description](https://yandex.cloud/en/docs/storage/s3/api-ref/object/delete)
+does not establish this property. Require exclusive write ownership for such
+endpoints; an ETag also cannot distinguish identical-content generations.
+
+Keep the supported fuser 0.18 transport. Foyer Storage 0.22.6 unconditionally
+requires fs4 0.13, and Foyer Memory requires foyer-intrusive-collections 0.10.0-dev.
+Neither fs2 nor the original intrusive-collections satisfies those package contracts.
+The Foyer source selection above supersedes the earlier registry-only rule.
+
+Use Tokio's existing keyed coordination primitives and owned permits for in-flight
+work. An exact-key cache does not model a partial read interval, a namespace
+generation or an enqueue fence. Use standard ordered ranges for non-overlapping
+extents and active chunks, without an additional cache engine or retention tier.
+
+For concurrent directory misses reuse the charged namespace registry and Tokio
+[watch](https://docs.rs/tokio/1.54.1/tokio/sync/watch/index.html) (MIT). Moka's
+sync initializer cannot await LIST or asynchronously resolve metadata. Waiters
+need a wake-up and a fresh cache check, not a second cache of completed pages.
+
+Share immutable dirty extent trees through the standard library's
+[`Arc::get_mut`](https://doc.rust-lang.org/std/sync/struct.Arc.html#method.get_mut)
+and `BTreeMap`. `Arc::make_mut` cannot fail admission before duplicating a
+shared tree. Charge the copy explicitly only when a live snapshot still owns
+the previous tree. Keep the existing `MetadataCharge` with each backing.
 
 ## Aggregate disk-cache funding — 2026-11-15
 
@@ -36,6 +107,15 @@ freeing guarantee, and external response owners legitimately retain their charge
 The pinned [timer wheel](https://github.com/moka-rs/moka/blob/v0.12.16/src/common/timer_wheel.rs)
 explains the real-clock regression's maintenance allowance. Do not add a custom
 timer, background sweeper or cache replacement for this requirement.
+
+For streamed directory pages choose the supported
+[LRU policy](https://docs.rs/moka/0.12.16/moka/policy/struct.EvictionPolicy.html#method.lru).
+Frequency-based admission can reject the next page when old pages were read
+once per frame, repeating LIST even for the very next remainder. The pinned
+[release](https://github.com/moka-rs/moka/releases/tag/v0.12.16) includes the
+concurrent LRU removal fix. [Issue 617](https://github.com/moka-rs/moka/pull/617)
+describes time-to-idle and dropped access records; these pages instead have a
+fixed expiry and check freshness on use. Keep the same weight bound and TTL.
 
 Namespace compression remains research. LevelDB's public BSD-licensed
 [restart-prefix blocks](https://github.com/google/leveldb/blob/1.23/table/block_builder.cc)
@@ -89,7 +169,7 @@ registry, storage scans, per-object accounting maps or engine/fork changes.
 
 Sources: [Foyer registry hook](https://docs.rs/foyer/0.22.6/foyer/struct.HybridCacheBuilder.html#method.with_metrics_registry),
 [mixtrics registry API](https://docs.rs/mixtrics/0.2.6/mixtrics/metrics/trait.RegistryOps.html),
-[pinned region manager](https://github.com/borislitv/foyer/blob/d60dd0462c1de1e0853590791371208b659c90bf/foyer-storage/src/engine/block/manager.rs).
+[published region manager](https://github.com/foyer-rs/foyer/blob/dd46245c45071d1036331e4e2c48e15386017b96/foyer-storage/src/engine/block/manager.rs).
 The result measures reserved data-region capacity, including unused tails and
 obsolete records, not useful payload bytes or distinct S3 objects.
 
@@ -127,7 +207,11 @@ than deleting kernel-owned inodes, changing the entry limit or introducing a FUS
 transport. TTL expiration does not itself send `FORGET`. A native directory walk
 can therefore retain kernel lookup references beyond the application's namespace
 capacity even though the files are clean and closed. Reuse the existing Tokio
-blocking notification slot and shutdown join; no dependency or unsafe code is added.
+semaphore and shutdown join. On Linux a single worker can be stuck taking the
+parent lock for each successive name. Allow eight independently charged batches
+to compete for that interval, with two entries per pressure frame. See also
+[fuser #798](https://github.com/cberner/fuser/issues/798) for the separate
+wire-identity limitation. No dependency or unsafe code is added.
 
 Invalidation must not be awaited from the related lookup/readdir request: the
 kernel may hold the parent directory lock until that reply completes. Schedule a
@@ -171,8 +255,8 @@ Sources: [Go SDK retryer](https://github.com/aws/aws-sdk-go/blob/v1.55.8/aws/cli
 
 ## Standard Foyer payload cache — 2026-11-17
 
-Select published [Foyer 0.22.6](https://docs.rs/foyer/0.22.6/foyer/) (Apache-2.0)
-from crates.io. The operator accepts optional recovery misses and requires the
+The previous selection was [Foyer 0.22.6](https://docs.rs/foyer/0.22.6/foyer/)
+(Apache-2.0) from crates.io. The operator accepts optional recovery misses and requires the
 native sharded HashMap, not the downstream bounded HashMap/BTreeSet. Retain
 buffered FileDevice I/O, exact immutable keys, bounded codecs and reinsertion
 through supported policy hooks. Do not add a replacement engine or shadow index.
@@ -282,7 +366,7 @@ owned flush gate, conditional reads and private-receipt recovery contract.
 
 ### Removal of retained application payload cache — 2026-11-14
 
-Reuse Apache-2.0 Foyer 0.22.6 from crates.io (the 2026-11-17 selection above)
+Reuse unmodified Apache-2.0 Foyer (see the upstream revision above)
 for persistent indexing, region eviction, recovery, record I/O, serialization
 and integrity. Its `FileDeviceBuilder` defaults to buffered I/O, and the selected
 `Store` defaults to Psync; backing-file page cache already participates. Retain
@@ -319,7 +403,7 @@ separate from daemon RSS.
 | Persistent region recency | [lru 0.19.0](https://docs.rs/lru/0.19.0/lru/) (MIT): bounded region-recency bookkeeping in the disk-cache policy; it does not retain clean RAM payload. |
 | Streaming/owners | bytes 1.12.1, futures-util 0.3.34, tokio-util 0.7.20 (MIT OR Apache-2.0): immutable owners and maintained stream/I/O adapters. Small charged Block views retain complete backing permits. |
 | Parsing/configuration | quick-xml 0.42.0 (MIT), clap/serde/serde_json/percent-encoding/thiserror (MIT OR Apache-2.0): bounded schema and compatibility adapters, not new parsers. |
-| OS/allocator | rustix 1.1.5 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT) safe process APIs; tikv jemalloc 0.7 (MIT OR Apache-2.0) default allocator/statistics. No local unsafe/FFI. |
+| OS/allocator | rustix 1.1.5 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT) safe process APIs; system allocator with stats_alloc 0.1.10 (MIT). No local unsafe/FFI. |
 | System comparison | stats_alloc 0.1.10 (MIT) delegates to System; six requested-allocation counters are not native heap/RSS. peak_alloc was rejected because its realloc/calloc implementation changes the measured behavior. |
 | Fixtures | tiny_http 0.12 (MIT OR Apache-2.0), rcgen/tempfile (MIT OR Apache-2.0), Moto and SeaweedFS (Apache-2.0); real HTTP/TLS boundaries plus faithful gated storage fakes. |
 | CPU accounting | psutil 7.2.2 (BSD-3-Clause) process counters and owned cgroup `cpu.stat`; wall time is not CPU consumed. |

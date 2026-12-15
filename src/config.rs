@@ -549,6 +549,10 @@ impl Config {
         Ok(())
     }
 
+    pub(crate) fn read_only(&self) -> bool {
+        self.mount_options.iter().any(|option| option == "ro")
+    }
+
     /// Shared by startup validation and construction, before any backend I/O.
     pub(crate) fn payload_budgets(&self) -> Result<PayloadBudgets> {
         use crate::write::{MAX_IO, PART_SIZE};
@@ -559,7 +563,11 @@ impl Config {
             .ok_or_else(|| Error::Config("invalid memory-limit in MiB".into()))?;
         // All lanes are carved out of the requested total, not hidden additions.
         let flush_bytes = 2 * PART_SIZE;
-        let ingress_bytes = (total / 16).max(MAX_IO);
+        let ingress_bytes = if self.read_only() {
+            0
+        } else {
+            (total / 16).max(MAX_IO)
+        };
         let data_bytes = total
             .checked_sub(flush_bytes + ingress_bytes)
             .filter(|bytes| *bytes >= 4 * MAX_IO)
@@ -625,7 +633,7 @@ impl Config {
     }
 
     fn validate_mount_options(&self) -> Result<()> {
-        if self.read_only_direct_io && !self.mount_options.iter().any(|o| o == "ro") {
+        if self.read_only_direct_io && !self.read_only() {
             return Err(Error::Config("read-only-direct-io requires -o ro".into()));
         }
         for option in &self.mount_options {

@@ -2153,6 +2153,159 @@ async fn standard_list_accepts_the_1000_entry_boundary_and_rejects_one_more() {
 }
 
 #[tokio::test]
+async fn list_metrics_follow_filesystem_intent_across_flat_and_delimited_pages_and_cache_hits() {
+    use geesefs_rs::{config::ListType, filesystem::Filesystem};
+    let page = |name: &str, truncated: bool| {
+        let next = if truncated {
+            "<NextContinuationToken>private-cursor</NextContinuationToken>"
+        } else {
+            ""
+        };
+        let xml = format!(
+            "<ListBucketResult><IsTruncated>{truncated}</IsTruncated>{next}\
+             <Contents><Key>prefix/debian/{name}</Key><Size>1</Size><ETag>v1</ETag></Contents>\
+             </ListBucketResult>"
+        );
+        (200, xml.into_bytes(), false)
+    };
+    let (store, task) = listing_server(vec![
+        (
+            200,
+            b"<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>".to_vec(),
+            false,
+        ),
+        (404, vec![], false), // HEAD debian
+        page("a", false),     // implicit directory
+        page("a", false),     // lookup of a preloads its parent
+        page("a", true),      // incomplete flat scan, so start a delimiter scan
+        page("a", true),
+        page("b", false),
+    ]);
+    let mut config = support::MemoryStore::config(32);
+    config.list_type = Some(ListType::Extended);
+    config.no_dir_object = true;
+    config.metrics_listen = Some("127.0.0.1:0".parse().unwrap());
+    let store = store.with_options(&config).unwrap();
+    let fs = Filesystem::new(config, std::sync::Arc::new(store)).unwrap();
+    let dir = fs.lookup(1, "debian").await.unwrap();
+    for _ in 0..2 {
+        assert_eq!(fs.lookup(dir.ino, "a").await.unwrap().attr().size, 1);
+        let entries = fs.directory_chunk(dir.ino, "", 10).await.unwrap();
+        assert_eq!(
+            entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+    }
+    let wire = task.join().unwrap();
+    assert_eq!(wire.iter().filter(|r| r.method == "GET").count(), 6);
+    assert_eq!(wire[1].method, "HEAD");
+    assert!(wire[4].url.contains("start-after=prefix%2Fdebian"));
+    assert!(!wire[4].url.contains("delimiter="));
+    assert!(wire[5].url.contains("delimiter="));
+    assert!(wire[6].url.contains("continuation-token=private-cursor"));
+    for (repo, reason) in [
+        ("root", "lookup_parent_preload"),
+        ("debian", "implicit_directory_probe"),
+        ("debian", "lookup_parent_preload"),
+        ("debian", "flat_subtree"),
+        ("debian", "delimiter_page"),
+        ("debian", "pagination"),
+    ] {
+        let name =
+            format!("geesefs_s3_list_requests_total{{repository=\"{repo}\",reason=\"{reason}\"}}");
+        assert_eq!(observation(&fs, &name), 1.);
+    }
+    assert_eq!(
+        observation(
+            &fs,
+            "geesefs_s3_attempts_total{operation=\"list\",transport=\"extension\"}"
+        ),
+        6.
+    );
+    let text = geesefs_rs::metrics::render(&fs).unwrap();
+    assert!(!text.contains("private-cursor"));
+    assert!(!text.contains("prefix/debian"));
+}
+
+#[tokio::test]
+async fn list_metrics_bound_unknown_repositories_and_separate_concurrent_sdk_pages() {
+    let ok = (200, b"<ListBucketResult/>".to_vec(), false);
+    let (store, task) = listing_server(vec![ok; 7]);
+    let (store, fs) = observed_backend(store);
+    tokio::try_join!(
+        store.list("rockylinux/9/", None, None),
+        store.list("private-repository/ubuntu/", None, None),
+        store.list("ubuntu-private/", None, None),
+        store.list("mirrors/CPAN/authors/", None, None),
+        store.list("deepin/dists/", None, None),
+        store.list("mirrors/nodejs.org/dist/", None, None),
+        store.list("pypi/web/packages/", None, None),
+    )
+    .unwrap();
+    assert_eq!(task.join().unwrap().len(), 7);
+    for (repo, expected) in [
+        ("rockylinux", 1.),
+        ("cpan", 1.),
+        ("deepin", 1.),
+        ("nodejs.org", 1.),
+        ("pypi", 1.),
+        ("other", 2.),
+    ] {
+        let name =
+            format!("geesefs_s3_list_attempts_total{{repository=\"{repo}\",reason=\"other\"}}");
+        assert_eq!(observation(&fs, &name), expected);
+    }
+    let text = geesefs_rs::metrics::render(&fs).unwrap();
+    assert!(!text.contains("private-repository"));
+    assert!(!text.contains("ubuntu"));
+}
+
+#[tokio::test]
+async fn list_metrics_count_wire_attempts_but_only_one_logical_page_across_retries_and_fallback() {
+    use geesefs_rs::config::ListType;
+    let (store, task) = listing_server(vec![
+        (503, b"<Error><Code>SlowDown</Code></Error>".to_vec(), false),
+        (
+            501,
+            b"<Error><Code>NotImplemented</Code></Error>".to_vec(),
+            false,
+        ),
+        (200, b"<ListBucketResult/>".to_vec(), false),
+    ]);
+    let (store, fs) = observed_backend(store);
+    let store = store.with_list_type(ListType::Extended);
+    assert!(store.list("../invalid", None, None).await.is_err());
+    store
+        .list("mirrors/Ubuntu/private-name/", Some("/"), None)
+        .await
+        .unwrap();
+    let wire = task.join().unwrap();
+    assert_eq!(wire.len(), 3);
+    assert!(wire[..2].iter().all(|r| r.url.contains("list-type=ext-v1")));
+    assert!(!wire[2].url.contains("list-type="));
+    for (metric, expected) in [("requests", 1.), ("attempts", 3.)] {
+        let name =
+            format!("geesefs_s3_list_{metric}_total{{repository=\"ubuntu\",reason=\"other\"}}");
+        assert_eq!(observation(&fs, &name), expected);
+    }
+    assert_eq!(
+        observation(
+            &fs,
+            "geesefs_s3_retries_total{operation=\"list\",transport=\"extension\"}"
+        ),
+        1.
+    );
+    let text = geesefs_rs::metrics::render(&fs).unwrap();
+    assert!(!text.contains("private-name"));
+    assert_eq!(
+        text.lines()
+            .filter(|line| line.starts_with("geesefs_s3_list_"))
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
 async fn extension_uses_sdk_signed_query_and_only_exact_unsupported_fallback() {
     use geesefs_rs::config::ListType;
     let standard=b"<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>prefix/a</Key><Size>1</Size><ETag>\"a\"</ETag></Contents></ListBucketResult>".to_vec();

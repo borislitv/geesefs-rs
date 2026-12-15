@@ -18,13 +18,21 @@ closed without merge; native metadata/conditional-response checks also expose
 unequal behavior. Preserve its raw measurements. This does not imply that Go
 cannot be optimized or that Rust automatically improves memory or speed.
 
+## Upstream Foyer and LIST observations — 2026-12-15
+
+The operator authorizes an exact [official upstream Git revision](dependency-decisions.md#upstream-foyer-recovery--2026-12-15)
+including #1296 until a suitable release is available. This supersedes the
+registry-only requirement for Foyer. Use recovery concurrency 32, preserve
+v0.1.24 media, and attribute outgoing S3 LIST traffic to bounded repository and
+reason labels. Listing policy and deployment are separate work.
+
 ## Standard Foyer scope — 2026-11-17
 
-The operator requires the unmodified published Foyer library and its native hash
-index; maintaining the downstream fork for optional-cache behavior is rejected.
-Use crates.io `foyer = 0.22.6`. Reinsertion remains enabled through supported
-policy hooks. Losing some optional cache hits during recovery is accepted; wrong
-returned bytes, blocked filesystem requests and misleading telemetry are not.
+Use the unmodified Foyer library and its native hash index; maintaining the
+downstream fork for optional-cache behavior is rejected. Reinsertion remains
+enabled through supported policy hooks. Losing some optional cache hits during
+recovery is accepted; wrong returned bytes, blocked filesystem requests and
+misleading telemetry are not.
 
 Qualify ordinary reuse/restart and continued population, bounded source fallback,
 runtime ownership and memory before the authorized scoped reader trial. The
@@ -33,7 +41,7 @@ data, resource settings, metadata freshness and writer durability. This does not
 authorize other-reader rollout. Website updates are explicitly out of scope.
 
 The first comparison retains 128-KiB records. Native index occupancy is not exposed
-by the released API: do not keep a shadow index for metrics or fabricate a zero.
+by the upstream API: do not keep a shadow index for metrics or fabricate a zero.
 Nominal sizing allowances are not an enforced native-index or recovery RSS bound.
 The former complete-hit-recovery and hard-slot-cap assertions are historical fork
 contracts, not requirements to reproduce with another custom engine.

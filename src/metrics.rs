@@ -2,6 +2,7 @@
 mod allocator;
 mod diagnostics;
 mod disk_cache;
+mod list;
 mod server;
 
 pub use allocator::allocation_stats;
@@ -10,6 +11,7 @@ pub(crate) use diagnostics::{
     BackendFailure, NamespaceGuard, Opcode, Stage, Trace, context, error_reason, namespace_lock,
     observe, scope,
 };
+pub(crate) use list::list_scope;
 pub use server::MetricsServer;
 
 use prometheus_client::{
@@ -227,33 +229,12 @@ fn independent_filesystem_metrics(registry: &mut Registry, snapshot: Snapshot) {
 fn memory_metrics(registry: &mut Registry) {
     let allocation = allocation_stats();
     if let Some(allocated) = allocation["allocated_bytes"].as_u64() {
-        let name = if allocation["allocator"] == "jemalloc" {
-            "geesefs_jemalloc_allocated_bytes"
-        } else {
-            "geesefs_system_requested_bytes"
-        };
         gauge(
             registry,
-            name,
-            "Allocator-accounted bytes; not process RSS or payload occupancy",
+            "geesefs_system_requested_bytes",
+            "Net requested Rust allocation bytes; excludes native allocations and retention",
             allocated,
         );
-    }
-    for name in [
-        "active",
-        "resident",
-        "mapped",
-        "retained_virtual",
-        "metadata",
-    ] {
-        if let Some(value) = allocation["allocator_page_stats"][format!("{name}_bytes")].as_u64() {
-            gauge(
-                registry,
-                &format!("geesefs_jemalloc_{name}_bytes"),
-                "Jemalloc page accounting; retained virtual mappings are not physical memory",
-                value,
-            );
-        }
     }
     if let Ok(status) = std::fs::read_to_string("/proc/self/status")
         && let Some(rss) = status.lines().find_map(|line| {

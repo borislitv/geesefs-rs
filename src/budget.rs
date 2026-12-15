@@ -13,6 +13,13 @@ pub struct Budget {
 }
 
 impl Budget {
+    pub(crate) fn disabled() -> Self {
+        Self {
+            semaphore: Arc::new(Semaphore::new(0)),
+            limit: 0,
+        }
+    }
+
     pub fn try_reserve(&self, size: usize) -> Result<Reservation> {
         if size > self.limit || size > u32::MAX as usize {
             return Err(Error::Budget {

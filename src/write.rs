@@ -7,7 +7,8 @@ use crate::{
     budget::{Block, Budget},
     config::Config,
     error::{Error, Result},
-    inode::{Extent, Inode, State},
+    inode::{Extent, Extents, Inode, State},
+    metadata_budget::{MetadataCharge, SharedKey, encoded_attribute_bytes},
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -33,6 +34,53 @@ impl UploadAdmission {
     }
 }
 
+/// Extents are disjoint, so only one preceding entry can cross the left edge.
+fn intersecting_keys(
+    extents: &BTreeMap<u64, Extent>,
+    start: u64,
+    end: u64,
+) -> std::ops::Range<u64> {
+    if start >= end {
+        return end..end;
+    }
+    let first = extents
+        .range(..start)
+        .next_back()
+        .filter(|(_, extent)| extent.end > start)
+        .map_or(start, |(&offset, _)| offset);
+    first..end
+}
+
+/// Preserve both possible boundary fragments without copying payloads or
+/// collecting temporary map entries. PATCH reconciliation skips newer writes.
+fn cut_extents(extents: &mut BTreeMap<u64, Extent>, start: u64, end: u64, through: u64) {
+    let keys = intersecting_keys(extents, start, end);
+    let mut left = None;
+    let mut right = None;
+    for (offset, extent) in extents.extract_if(keys, |_, extent| extent.version <= through) {
+        if offset < start {
+            left = Some((
+                offset,
+                Extent {
+                    end: start,
+                    ..extent.clone()
+                },
+            ));
+        }
+        if extent.end > end {
+            right = Some((
+                end,
+                Extent {
+                    data_offset: extent.data_offset + (end - offset) as usize,
+                    ..extent
+                },
+            ));
+        }
+    }
+    extents.extend(left);
+    extents.extend(right);
+}
+
 pub fn insert_extent(state: &mut State, offset: u64, block: Block) -> Result<()> {
     let length = block.as_slice().len();
     if length == 0 {
@@ -47,50 +95,21 @@ pub fn insert_extent(state: &mut State, offset: u64, block: Block) -> Result<()>
     if state.extents.len() >= 65536 {
         return Err(Error::Fs(libc::ENOMEM));
     }
-    let _temporary = state
-        .metadata_budget()
-        .charge(2 * state.extents.len() * std::mem::size_of::<(u64, Extent)>())?;
-    let overlaps: Vec<_> = state
-        .extents
-        .range(..end)
-        .filter(|(_, e)| e.end > offset)
-        .map(|(&start, e)| (start, e.clone()))
-        .collect();
-    state.writer_mut_with(
-        3 * (std::mem::size_of::<(u64, Extent)>() + crate::metadata_budget::LINKS),
-    )?;
-    for (start, extent) in overlaps {
-        state.writer_mut()?.extents.remove(&start);
-        if start < offset {
-            state.writer_mut()?.extents.insert(
-                start,
-                Extent {
-                    end: offset,
-                    ..extent.clone()
-                },
-            );
-        }
-        if extent.end > end {
-            state.writer_mut()?.extents.insert(
+    let budget = state.metadata_budget().clone();
+    let version = state.version + 1;
+    state.writer_mut()?.extents.edit(&budget, 3, |extents| {
+        cut_extents(extents, offset, end, u64::MAX);
+        extents.insert(
+            offset,
+            Extent {
                 end,
-                Extent {
-                    data_offset: extent.data_offset + (end - start) as usize,
-                    ..extent
-                },
-            );
-        }
-    }
-    state.version += 1;
-    let version = state.version;
-    state.writer_mut()?.extents.insert(
-        offset,
-        Extent {
-            end,
-            data: block,
-            data_offset: 0,
-            version,
-        },
-    );
+                data: block,
+                data_offset: 0,
+                version,
+            },
+        );
+    })?;
+    state.version = version;
     state.size = state.size.max(end);
     state.mtime = std::time::SystemTime::now();
     state.settle_metadata();
@@ -105,20 +124,26 @@ pub fn truncate(state: &mut State, size: u64) -> Result<()> {
         return Err(Error::Fs(libc::ENOMEM));
     }
     state.writer_mut_with(std::mem::size_of::<(u64, u64)>() + crate::metadata_budget::LINKS)?;
-    state.version += 1;
+    let version = state.version + 1;
     if size < state.size {
-        if state.cuts.len() >= 65536 {
-            return Err(Error::Fs(libc::ENOMEM));
+        let budget = state.metadata_budget().clone();
+        let writer = state.writer_mut()?;
+        if size == 0 {
+            writer.extents.clear();
+        } else if let Err(error) = writer.extents.edit(&budget, 0, |extents| {
+            extents.retain(|&start, e| {
+                e.end = e.end.min(size);
+                start < size
+            });
+        }) {
+            state.settle_metadata();
+            return Err(error);
         }
-        let version = state.version;
-        state.writer_mut()?.truncate_version = version;
-        state.writer_mut()?.cuts.insert(version, size);
+        writer.truncate_version = version;
+        writer.cuts.insert(version, size);
         state.visible_remote_size = state.visible_remote_size.min(size);
-        state.writer_mut()?.extents.retain(|&start, e| {
-            e.end = e.end.min(size);
-            start < size
-        });
     }
+    state.version = version;
     state.size = size;
     state.mtime = std::time::SystemTime::now();
     state.settle_metadata();
@@ -126,17 +151,35 @@ pub fn truncate(state: &mut State, size: u64) -> Result<()> {
 }
 
 pub struct Snapshot {
-    pub(crate) metadata_charge: crate::metadata_budget::MetadataCharge,
-    pub(crate) key: crate::metadata_budget::SharedKey,
+    metadata_charge: MetadataCharge,
+    pub(crate) key: SharedKey,
     pub(crate) size: u64,
     pub(crate) version: u64,
     pub(crate) remote: Option<CachedRemote>,
     pub(crate) visible: u64,
-    pub(crate) extents: BTreeMap<u64, Extent>,
+    pub(crate) extents: Extents,
     pub(crate) metadata: CachedMetadata,
 }
 
 impl Snapshot {
+    pub(crate) fn capture(state: &State, key: SharedKey, size: u64) -> Result<Self> {
+        // Cuts, negative lookups and writer bookkeeping stay on the inode.
+        // The key, attributes, remote and extent tree are already charged owners.
+        let metadata_charge = state
+            .metadata_budget()
+            .charge_with(|| Self::bytes_for(state.remote.as_ref()))?;
+        Ok(Self {
+            metadata_charge,
+            key,
+            size,
+            version: state.version,
+            remote: state.remote.clone(),
+            visible: state.visible_remote_size,
+            extents: state.extents.clone(),
+            metadata: state.metadata.clone(),
+        })
+    }
+
     pub fn key(&self) -> &str {
         &self.key
     }
@@ -149,46 +192,30 @@ impl Snapshot {
     pub fn remote(&self) -> Option<&crate::backend::metadata::RemoteRecord> {
         self.remote.as_deref()
     }
-    fn set_remote(
-        &mut self,
-        remote: CachedRemote,
-        credit: &mut crate::metadata_budget::MetadataCharge,
-    ) -> Result<()> {
-        let previous = self.remote.replace(remote);
-        let result = self
-            .metadata_charge
-            .ensure_from(self.metadata_bytes(), credit);
-        if result.is_err() {
-            self.remote = previous;
-        }
-        result?;
-        self.settle_metadata()
+    fn set_remote(&mut self, remote: CachedRemote, credit: &mut MetadataCharge) -> Result<()> {
+        let bytes = Self::bytes_for(Some(&remote));
+        self.metadata_charge.ensure_from(bytes, credit)?;
+        self.metadata_charge.resize(bytes)?;
+        self.remote = Some(remote);
+        Ok(())
+    }
+    fn bytes_for(remote: Option<&CachedRemote>) -> usize {
+        remote.map_or(size_of::<Self>(), |r| Self::with_remote_bytes(r.etag.len()))
+    }
+    fn with_remote_bytes(etag_len: usize) -> usize {
+        // One transient conditional-read DTO per snapshot, not another
+        // retained metadata map or another charge for the shared baseline.
+        size_of::<Self>() + size_of::<ObjectHead>() + etag_len
     }
     fn metadata_bytes(&self) -> usize {
-        use crate::metadata_budget::LINKS;
-        std::mem::size_of::<Self>()
-            // One transient conditional-read DTO per snapshot, not another
-            // retained metadata map or another charge for the shared baseline.
-            + self.remote.as_ref().map_or(0, |remote| std::mem::size_of::<ObjectHead>() + remote.etag.len())
-            + self.extents.len() * (std::mem::size_of::<(u64, Extent)>() + LINKS)
-    }
-    pub(crate) fn settle_metadata(&mut self) -> Result<()> {
-        if !self.metadata_charge.budget().enabled() {
-            return Ok(());
-        }
-        let bytes = self.metadata_bytes();
-        if bytes > self.metadata_charge.bytes() {
-            return Err(Error::Fs(libc::ENOMEM));
-        }
-        // Settlement never attempts late admission after a copy was built.
-        self.metadata_charge.resize(bytes)
+        Self::bytes_for(self.remote.as_ref())
     }
     pub(crate) fn try_clone(&self) -> Result<Self> {
         let charge = self
             .metadata_charge
             .budget()
-            .charge_with(|| 2 * self.metadata_bytes())?;
-        let mut snapshot = Self {
+            .charge_with(|| self.metadata_bytes())?;
+        Ok(Self {
             metadata_charge: charge,
             key: self.key.clone(),
             size: self.size,
@@ -197,9 +224,7 @@ impl Snapshot {
             visible: self.visible,
             extents: self.extents.clone(),
             metadata: self.metadata.clone(),
-        };
-        snapshot.settle_metadata()?;
-        Ok(snapshot)
+        })
     }
 }
 
@@ -221,6 +246,99 @@ pub(crate) struct PendingUpload {
 // Responses beyond this bound require additional admission and can fail without
 // acknowledging durability; no finite reservation promises arbitrary HEAD data.
 const COMMIT_ETAG_SLACK: usize = 1024;
+const RECEIPT_BYTES: usize = 16;
+const RECEIPT_HEX_LEN: usize = 2 * RECEIPT_BYTES;
+
+fn upload_plan_bytes(snapshot: usize, encoding: usize, projections: usize) -> usize {
+    (3 * (snapshot + encoding)).max(projections + 2 * encoding) + 1024
+}
+
+fn pending_bytes(key: &str, receipt_capacity: usize) -> usize {
+    size_of::<PendingUpload>() + key.len() + receipt_capacity
+}
+
+fn single_limit(config: &Config) -> u64 {
+    config.single_part.max(5) * 1024 * 1024
+}
+
+fn bootstrap_prefix(config: &Config, visible: u64, size: u64) -> Option<u64> {
+    // Committing a short prefix must never destroy an uncached source tail.
+    if !config.prefer_patch_uploads || visible != 0 || size <= single_limit(config) {
+        return None;
+    }
+    let prefix = config.part_sizes.range(1)?.end;
+    (size > prefix).then_some(prefix)
+}
+
+fn encoding_after_write(state: &State, config: &Config) -> usize {
+    let mut encoding = state.metadata.encoding_bytes();
+    const U32_DIGITS: usize = u32::MAX.ilog10() as usize + 1;
+    const U64_DIGITS: usize = u64::MAX.ilog10() as usize + 1;
+    // Existing remote objects can lack the attributes added by prepare_metadata.
+    for (enabled, key, digits) in [
+        (config.enable_perms, &config.uid_attr, U32_DIGITS),
+        (config.enable_perms, &config.gid_attr, U32_DIGITS),
+        (
+            config.enable_perms || config.specials_enabled(),
+            &config.mode_attr,
+            U32_DIGITS,
+        ),
+        (
+            config.specials_enabled() && state.rdev != 0,
+            &config.rdev_attr,
+            U32_DIGITS,
+        ),
+        (config.enable_mtime, &config.mtime_attr, U64_DIGITS),
+    ] {
+        if enabled {
+            let old = state
+                .metadata
+                .get(key)
+                .map_or(0, |v| encoded_attribute_bytes(key, v.len()));
+            encoding += encoded_attribute_bytes(key, digits).saturating_sub(old);
+        }
+    }
+    encoding
+}
+
+/// A sparse writer must not consume the last space for its own next serial
+/// snapshot and upload. Hold this allowance only during extent growth. It is
+/// not a permanent reservation against other users of the mount-wide quota.
+pub(crate) fn write_headroom(state: &State, config: &Config, end: u64) -> Result<MetadataCharge> {
+    state.metadata_budget().charge_with(|| {
+        let encoding = encoding_after_write(state, config);
+        // Two shared snapshots, pending receipt, request maps and two ordinary
+        // HEAD projections. Larger actual responses still need independent admission.
+        let projection = Inode::metadata_estimate("", Some(&ObjectHead::default()))
+            + COMMIT_ETAG_SLACK
+            + encoded_attribute_bytes(UPLOAD_RECEIPT, RECEIPT_HEX_LEN)
+            + encoding;
+        // The committed prefix becomes a baseline for both the append and a
+        // possible full-upload fallback. Their request maps never overlap.
+        let size = state.size.max(end);
+        let bootstrap = bootstrap_prefix(config, state.visible_remote_size, size).is_some();
+        let mut snapshot = Snapshot::bytes_for(state.remote.as_ref());
+        let prefix_owner = if bootstrap {
+            snapshot = snapshot.max(Snapshot::with_remote_bytes(COMMIT_ETAG_SLACK));
+            projection
+        } else {
+            0
+        };
+        let key = state.data_key.as_ref().unwrap_or(&state.key);
+        let put = upload_plan_bytes(snapshot, encoding, 2 * projection)
+            + pending_bytes(key, RECEIPT_HEX_LEN);
+        let patch = if bootstrap {
+            patch_plan_bytes(snapshot, encoding) + prefix_owner + COMMIT_ETAG_SLACK
+        } else if config.enable_patch
+            && let Some(remote) = &state.remote
+        {
+            patch_plan_bytes(snapshot, encoding) + remote.bytes() + COMMIT_ETAG_SLACK
+        } else {
+            0
+        };
+        prefix_owner + 2 * snapshot + put.max(patch)
+    })
+}
 
 fn canonical_metadata(
     wire: &HashMap<String, String>,
@@ -332,37 +450,25 @@ pub fn snapshot(node: &Inode, config: &Config) -> Result<Option<Snapshot>> {
             "geesefs-upload-receipt is reserved for upload provenance".into(),
         ));
     }
-    let charge = state
-        .metadata_budget()
-        .charge_with(|| 2 * state.metadata_bytes())?;
-    let mut snapshot = Snapshot {
-        metadata_charge: charge,
-        key: if state.mode & libc::S_IFMT == libc::S_IFDIR && !state.key.is_empty() {
-            let key = state.data_key.as_ref().unwrap_or(&state.key);
-            let mut key_charge = state.metadata_budget().charge(key.len() + 1 + 128)?;
-            let value = format!("{key}/");
-            crate::metadata_budget::SharedKey::from_admitted(value, &mut key_charge)?
-        } else {
-            state.data_key.as_ref().unwrap_or(&state.key).clone()
-        },
-        size: if state.mode & libc::S_IFMT == libc::S_IFREG {
-            state.size
-        } else {
-            0
-        },
-        version: state.version,
-        remote: state.remote.clone(),
-        visible: state.visible_remote_size,
-        extents: state.extents.clone(),
-        metadata: state.metadata.clone(),
+    let key = state.data_key.as_ref().unwrap_or(&state.key);
+    let key = if state.mode & libc::S_IFMT == libc::S_IFDIR && !state.key.is_empty() {
+        let mut key_charge = state.metadata_budget().charge(key.len() + 1 + 128)?;
+        SharedKey::from_admitted(format!("{key}/"), &mut key_charge)?
+    } else {
+        key.clone()
     };
-    snapshot.settle_metadata()?;
-    Ok(Some(snapshot))
+    let size = if state.mode & libc::S_IFMT == libc::S_IFREG {
+        state.size
+    } else {
+        0
+    };
+    Snapshot::capture(&state, key, size).map(Some)
 }
 
 pub fn overlay(snapshot: &Snapshot, start: u64, data: &mut [u8]) {
     let end = start + data.len() as u64;
-    for (&offset, extent) in snapshot.extents.range(..end) {
+    let keys = intersecting_keys(&snapshot.extents, start, end);
+    for (&offset, extent) in snapshot.extents.range(keys) {
         let left = offset.max(start);
         let right = extent.end.min(end);
         if right <= left {
@@ -422,23 +528,17 @@ pub(crate) async fn flush_locked_before(
     {
         return retire(node, &snapshot, head);
     }
-    let single_limit = config.single_part.max(5) * 1024 * 1024;
-    let prefix = config.part_sizes.range(1).map_or(0, |range| range.end);
-    // Bootstrap only new/fully truncated uploads: committing a short prefix of
-    // an existing object would destroy an uncached source tail before copying it.
-    let mut bootstrap = config.prefer_patch_uploads
-        && snapshot.visible == 0
-        && prefix > 0
-        && snapshot.size > prefix
-        && snapshot.size > single_limit;
+    let mut prefix = bootstrap_prefix(config, snapshot.visible, snapshot.size);
     loop {
         // Keep request-map copies charged until the operation completes or is
         // cancelled. The durable receipt has its own, longer-lived owner.
-        let mut request_metadata = snapshot.metadata_charge.budget().charge_with(|| {
-            3 * (snapshot.metadata_bytes() + snapshot.metadata.encoding_bytes()) + 1024
-        })?;
-        let upload_size = if bootstrap { prefix } else { snapshot.size };
-        let mut random = [0u8; 16];
+        let budget = snapshot.metadata_charge.budget();
+        let encoding = budget.estimate(|| snapshot.metadata.encoding_bytes());
+        let plan =
+            |projections| upload_plan_bytes(snapshot.metadata_bytes(), encoding, projections);
+        let mut request_metadata = budget.charge_with(|| plan(0))?;
+        let upload_size = prefix.unwrap_or(snapshot.size);
+        let mut random = [0u8; RECEIPT_BYTES];
         getrandom::fill(&mut random).map_err(|_| Error::Fs(libc::EIO))?;
         let receipt = random
             .iter()
@@ -453,9 +553,7 @@ pub(crate) async fn flush_locked_before(
         let projection_bytes = request_metadata
             .budget()
             .estimate(|| 2 * (Inode::metadata_estimate("", Some(&expected)) + COMMIT_ETAG_SLACK));
-        let required = request_metadata
-            .budget()
-            .estimate(|| projection_bytes + 2 * snapshot.metadata.encoding_bytes() + 1024);
+        let required = budget.estimate(|| plan(projection_bytes));
         if required > request_metadata.bytes() {
             request_metadata.resize(required)?;
         }
@@ -465,9 +563,7 @@ pub(crate) async fn flush_locked_before(
             &mut request_metadata,
         )?;
         let progress_credit = request_metadata.take(projection_bytes)?;
-        let pending_charge = snapshot.metadata_charge.budget().charge(
-            std::mem::size_of::<PendingUpload>() + snapshot.key.len() + receipt.capacity(),
-        )?;
+        let pending_charge = budget.charge(pending_bytes(&snapshot.key, receipt.capacity()))?;
         let pending = Arc::new(PendingUpload {
             _metadata_charge: pending_charge,
             key: snapshot.key.clone(),
@@ -477,7 +573,7 @@ pub(crate) async fn flush_locked_before(
             metadata,
             progress_credit: std::sync::Mutex::new(progress_credit),
         });
-        let committed = if !bootstrap && upload_size <= single_limit {
+        let committed = if prefix.is_none() && upload_size <= single_limit(config) {
             let _part =
                 tokio::time::timeout(config.http_timeout, admission.parts.clone().acquire_owned())
                     .await
@@ -486,13 +582,13 @@ pub(crate) async fn flush_locked_before(
             let body = crate::upload_body::stream(store, &snapshot, 0, snapshot.size, lane)?;
             will_mutate(&mut before)?;
             node.state.lock().unwrap().writer_mut()?.pending_upload = Some(pending.clone());
-            store
-                .put(&snapshot.key, body, expected.metadata.clone())
-                .await?
+            store.put(&snapshot.key, body, expected.metadata).await?
         } else {
+            // Fund the shared part owner before creating an upload on S3.
+            let part_snapshot = Arc::new(snapshot.try_clone()?);
             will_mutate(&mut before)?;
             let upload = store
-                .begin_upload(&snapshot.key, expected.metadata.clone(), snapshot.size)
+                .begin_upload(&snapshot.key, expected.metadata, snapshot.size)
                 .await?;
             let mut guard = UploadGuard {
                 store: store.clone(),
@@ -505,7 +601,7 @@ pub(crate) async fn flush_locked_before(
             let tasks = guard.tasks.as_mut().expect("owned part tasks");
             let result: Result<String> = async {
                 let mut parts = BTreeMap::new();
-                let snapshot = Arc::new(snapshot.try_clone()?);
+                let snapshot = part_snapshot;
                 let per_file = Arc::new(tokio::sync::Semaphore::new(config.max_parallel_parts));
                 let mut offset = 0;
                 let mut number = 0u32;
@@ -519,7 +615,8 @@ pub(crate) async fn flush_locked_before(
                             .ok_or(Error::Fs(libc::EFBIG))?;
                         let end = range.end.min(upload_size);
                         let length = end - offset;
-                        let dirty = snapshot.extents.range(..end).any(|(_, e)| e.end > offset);
+                        let keys = intersecting_keys(&snapshot.extents, offset, end);
+                        let dirty = snapshot.extents.range(keys).next().is_some();
                         let copy = !dirty && end <= snapshot.visible && snapshot.remote.is_some();
                         let at = offset;
                         let part_number = number as i32 + 1;
@@ -634,37 +731,39 @@ pub(crate) async fn flush_locked_before(
         };
         // A successful commit already supplies its exact generation. Preserve it
         // before a fallible verification HEAD, without retiring dirty ownership.
-        let remote = CachedRemote::from_admitted(
+        let committed = CachedRemote::from_admitted(
             ObjectHead {
                 size: upload_size,
-                etag: committed.clone(),
+                etag: committed,
                 ..Default::default()
             },
             pending.metadata.clone(),
             &mut pending.progress_credit.lock().unwrap(),
         )?;
-        progress_version(node, snapshot.version, remote.clone());
+        progress_version(node, snapshot.version, committed.clone());
         if let Some(writer) = node.state.lock().unwrap().writer.as_deref_mut() {
             writer.pending_upload = None;
         }
         let head = store.head(&snapshot.key).await?;
-        if head.size != upload_size || head.etag != committed {
+        if head.size != upload_size || head.etag != committed.etag {
             return Err(Error::InvalidResponse(
                 "committed object size/generation differs from snapshot".into(),
             ));
         }
         let remote = project_head(
             head,
-            Some(&remote),
+            Some(&committed),
             &pending.metadata,
             &mut pending.progress_credit.lock().unwrap(),
         )?;
-        if !bootstrap {
+        if prefix.is_none() {
             return retire(node, &snapshot, remote);
         }
         progress_version(node, snapshot.version, remote.clone());
         snapshot.visible = remote.size;
         snapshot.set_remote(remote, &mut pending.progress_credit.lock().unwrap())?;
+        // The verified prefix no longer needs its receipt or request maps.
+        drop((pending, committed, request_metadata));
         if let Some(head) = patch_snapshot(
             store,
             node,
@@ -679,7 +778,7 @@ pub(crate) async fn flush_locked_before(
             return retire(node, &snapshot, head);
         }
         // An explicit unsupported response permits a bounded full-upload fallback.
-        bootstrap = false;
+        prefix = None;
     }
 }
 
@@ -687,6 +786,22 @@ fn retire(node: &Inode, snapshot: &Snapshot, remote: CachedRemote) -> Result<()>
     let mut state = node.state.lock().unwrap();
     if state.deleted {
         return Err(Error::Fs(libc::ENOENT));
+    }
+    let budget = state.metadata_budget().clone();
+    let unchanged = state.version == snapshot.version;
+    if let Some(writer) = state.writer.as_deref_mut() {
+        if unchanged
+            || !writer
+                .extents
+                .values()
+                .any(|e| e.version > snapshot.version)
+        {
+            writer.extents.clear();
+        } else {
+            writer.extents.edit(&budget, 0, |extents| {
+                extents.retain(|_, e| e.version > snapshot.version);
+            })?;
+        }
     }
     // Keep live xattr names/bytes: wire normalization is lossy. The remote
     // baseline retains its independently decoded metadata for reconciliation.
@@ -700,7 +815,6 @@ fn retire(node: &Inode, snapshot: &Snapshot, remote: CachedRemote) -> Result<()>
         .min(snapshot.size);
     if let Some(writer) = state.writer.as_deref_mut() {
         writer.cuts.retain(|&version, _| version > snapshot.version);
-        writer.extents.retain(|_, e| e.version > snapshot.version);
     }
     state.durable = snapshot.version;
     // A verified commit is a newer authoritative observation than a LIST that
@@ -715,7 +829,7 @@ fn patchable(snapshot: &Snapshot, config: &Config) -> bool {
         remote.size > 0
             && snapshot.visible >= remote.size
             && snapshot.size >= remote.size
-            && (snapshot.size <= config.single_part.max(5) * 1024 * 1024
+            && (snapshot.size <= single_limit(config)
                 || remote.etag.trim_matches('"').contains('-'))
     })
 }
@@ -738,7 +852,7 @@ fn progress_version(node: &Inode, version: u64, remote: CachedRemote) {
     state.settle_metadata();
 }
 
-async fn reconcile_upload(store: &Arc<dyn Store>, node: &Inode) -> Result<()> {
+pub(crate) async fn reconcile_upload(store: &Arc<dyn Store>, node: &Inode) -> Result<()> {
     let (pending, previous, budget) = {
         let state = node.state.lock().unwrap();
         let budget = state.metadata_budget().clone();
@@ -821,13 +935,10 @@ async fn refresh_conflict(
     let previous_bytes = state
         .metadata_budget()
         .estimate(|| snapshot.remote.as_ref().map_or(0, CachedRemote::bytes));
-    let _temporary = state.metadata_budget().charge(
-        4 * (incoming + previous_bytes)
-            + state.extents.len() * std::mem::size_of::<(u64, Extent)>(),
-    )?;
-    state.admit_metadata(
-        incoming + 2 * (std::mem::size_of::<(u64, Extent)>() + crate::metadata_budget::LINKS),
-    )?;
+    let _temporary = state
+        .metadata_budget()
+        .charge(4 * (incoming + previous_bytes))?;
+    state.admit_metadata(incoming)?;
     // Adopt remote changes only for metadata keys not modified locally. This
     // also preserves writes/xattrs newer than the failed snapshot.
     let previous = &snapshot.remote.as_ref().expect("PATCH baseline").metadata;
@@ -855,32 +966,11 @@ async fn refresh_conflict(
     } else {
         metadata
     };
-    let overlapping: Vec<_> = state
-        .extents
-        .range(..end)
-        .filter(|(_, extent)| discard && extent.end > start && extent.version <= snapshot.version)
-        .map(|(&offset, extent)| (offset, extent.clone()))
-        .collect();
-    for (offset, extent) in overlapping {
-        state.writer_mut()?.extents.remove(&offset);
-        if offset < start {
-            state.writer_mut()?.extents.insert(
-                offset,
-                Extent {
-                    end: start,
-                    ..extent.clone()
-                },
-            );
-        }
-        if extent.end > end {
-            state.writer_mut()?.extents.insert(
-                end,
-                Extent {
-                    data_offset: extent.data_offset + (end - offset) as usize,
-                    ..extent
-                },
-            );
-        }
+    if discard {
+        let budget = state.metadata_budget().clone();
+        state.writer_mut()?.extents.edit(&budget, 2, |extents| {
+            cut_extents(extents, start, end, snapshot.version);
+        })?;
     }
     if discard && state.version == snapshot.version && state.extents.is_empty() {
         state.size = head.size;
@@ -900,6 +990,34 @@ async fn refresh_conflict(
     Ok(())
 }
 
+fn patch_plan_bytes(snapshot: usize, encoding: usize) -> usize {
+    3 * (snapshot + encoding) + 4096
+}
+
+/// Merge adjacent mutations in order, keeping only the next interval live.
+/// The growing tail covers every extent starting in it, including sparse holes.
+fn patch_intervals(
+    extents: &Extents,
+    skip_before: u64,
+    remote_size: u64,
+    size: u64,
+) -> impl Iterator<Item = (u64, u64)> + '_ {
+    let keys = intersecting_keys(extents, skip_before, size.min(remote_size));
+    let tail = (size > remote_size).then_some((remote_size, size));
+    let mut ranges = extents
+        .range(keys)
+        .map(move |(&start, extent)| (start.max(skip_before), extent.end))
+        .chain(tail)
+        .peekable();
+    std::iter::from_fn(move || {
+        let (start, mut end) = ranges.next()?;
+        while let Some((_, right)) = ranges.next_if(|&(left, _)| left <= end) {
+            end = end.max(right);
+        }
+        Some((start, end))
+    })
+}
+
 async fn patch_snapshot(
     store: &Arc<dyn Store>,
     node: &Inode,
@@ -909,31 +1027,17 @@ async fn patch_snapshot(
     skip_before: u64,
     before: &mut Option<&mut BeforeMutation<'_>>,
 ) -> Result<Option<CachedRemote>> {
+    let remote_size = snapshot.remote.as_ref().expect("PATCH eligibility").size;
     let mut patch_metadata = snapshot.metadata_charge.budget().charge_with(|| {
-        3 * (snapshot.metadata_bytes() + snapshot.metadata.encoding_bytes()) + 4096
+        patch_plan_bytes(
+            snapshot.metadata_bytes(),
+            snapshot.metadata.encoding_bytes(),
+        )
     })?;
-    let remote = snapshot.remote.as_ref().expect("PATCH eligibility").clone();
-    // Dirty extents and a growing zero tail are the only requested mutations.
-    // Keep each request within a fixed payload lane; never materialize an object.
-    let mut ranges: Vec<(u64, u64)> = snapshot
-        .extents
-        .iter()
-        .filter(|(_, e)| e.end > skip_before)
-        .map(|(&start, e)| (start.max(skip_before), e.end))
-        .collect();
-    if snapshot.size > remote.size {
-        ranges.push((remote.size, snapshot.size));
-    }
-    ranges.sort_unstable();
-    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
-    for (start, end) in ranges {
-        if let Some(last) = merged.last_mut().filter(|last| start <= last.1) {
-            last.1 = last.1.max(end);
-        } else {
-            merged.push((start, end));
-        }
-    }
-    for (start, end) in merged {
+    // Keep the charged immutable tree while updating the snapshot's ETag.
+    // A retry can revisit the prefix without admitting a second full plan.
+    let extents = snapshot.extents.clone();
+    for (start, end) in patch_intervals(&extents, skip_before, remote_size, snapshot.size) {
         let mut offset = start;
         while offset < end {
             let (number, part) = config
@@ -956,7 +1060,7 @@ async fn patch_snapshot(
             let mut generation_credit = snapshot
                 .metadata_charge
                 .budget()
-                .charge_with(|| remote.bytes() + 1024)?;
+                .charge_with(|| remote.bytes() + COMMIT_ETAG_SLACK)?;
             let current = remote.clone();
             let result = async {
                 let body =
@@ -1092,10 +1196,15 @@ pub(crate) fn remote_only(snapshot: &Snapshot, offset: u64, length: usize) -> bo
                 .min(snapshot.visible)
                 .min(remote.size)
                 .saturating_sub(offset)
-            && !snapshot
+            && snapshot
                 .extents
-                .range(..offset + length as u64)
-                .any(|(_, extent)| extent.end > offset)
+                .range(intersecting_keys(
+                    &snapshot.extents,
+                    offset,
+                    offset + length as u64,
+                ))
+                .next()
+                .is_none()
     })
 }
 
@@ -1125,7 +1234,8 @@ pub async fn materialize(
             .saturating_sub(offset)
             .min(length as u64) as usize;
         let mut covered = offset;
-        for (&start, extent) in snapshot.extents.range(..offset + available as u64) {
+        let keys = intersecting_keys(&snapshot.extents, offset, offset + available as u64);
+        for (&start, extent) in snapshot.extents.range(keys) {
             if start > covered {
                 break;
             }

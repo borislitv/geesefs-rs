@@ -25,6 +25,11 @@ use tokio::{
     time::Instant,
 };
 
+// Entry invalidations can run only between parent-locked kernel requests.
+// Leave several notifications in flight per new PLUS reference under pressure.
+const RETIREMENT_SLOTS: u32 = 8;
+const PRESSURE_FRAME_ENTRIES: u64 = 2;
+
 pub fn errno(error: Error) -> Errno {
     match error {
         Error::Fs(code) => Errno::from_i32(code),
@@ -290,9 +295,10 @@ impl Directory {
             }
             self.cookie = next;
             self.last = entry.name;
-            // Publish a nonempty prefix while kernel owners are near the bound.
-            // A related notification may need the parent lock until this reply.
-            if fs.namespace_pressure() {
+            // Count only this wire frame, not entries skipped after a seek.
+            if self.cookie.saturating_sub(offset) >= PRESSURE_FRAME_ENTRIES
+                && fs.namespace_pressure()
+            {
                 return Ok(true);
             }
         }
@@ -410,7 +416,7 @@ impl Fuse {
             directories: Arc::new(Mutex::new(BTreeMap::new())),
             files: Arc::new(Mutex::new(BTreeMap::new())),
             handle_slots,
-            cache_retirement: Arc::new(Semaphore::new(1)),
+            cache_retirement: Arc::new(Semaphore::new(RETIREMENT_SLOTS as usize)),
             namespace_retirement_scan: Arc::new(Mutex::new(Default::default())),
             next_handle: Arc::new(AtomicU64::new(1)),
             notifier: Arc::new(Mutex::new(None)),
@@ -621,7 +627,11 @@ impl Fuse {
             if admission.closing {
                 return;
             }
-            let Ok(permit) = self.cache_retirement.clone().try_acquire_owned() else {
+            let Ok(permit) = self
+                .cache_retirement
+                .clone()
+                .try_acquire_many_owned(RETIREMENT_SLOTS)
+            else {
                 return;
             };
             permit
@@ -629,8 +639,8 @@ impl Fuse {
         // KEEP_CACHE is unset: these pages cannot survive the next open. Release
         // them once no file/mmap owns them. Kernel notifications can block on
         // writeback, so keep them off both the session and async worker threads.
-        // One separate slot bounds notifications without consuming the request
-        // admission needed by any kernel writeback; shutdown joins this owner.
+        // File retirement remains exclusive. It cannot consume the request
+        // admission needed by kernel writeback; shutdown joins all owners.
         self.runtime.spawn_blocking(move || {
             let _permit = permit;
             if closed_clean_file(&node)
@@ -833,7 +843,7 @@ impl fuser::Filesystem for Fuse {
                     .map_err(|_| Error::Cancelled)?;
                 let _retirement = self
                     .cache_retirement
-                    .acquire()
+                    .acquire_many(RETIREMENT_SLOTS)
                     .await
                     .map_err(|_| Error::Cancelled)?;
                 self.files.lock().unwrap().clear();
@@ -993,6 +1003,10 @@ impl fuser::Filesystem for Fuse {
             (offset, data.len() as u64),
             reply,
         );
+        if let Err(error) = self.fs.check_write() {
+            reply.failure(error);
+            return;
+        }
         if data.len() > MAX_IO {
             reply.error(Errno::EINVAL);
             return;

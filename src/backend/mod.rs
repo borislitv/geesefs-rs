@@ -13,6 +13,19 @@ use extended_list::ListPage;
 use s3::ObjectHead;
 use std::{collections::HashMap, sync::Mutex};
 
+/// Filesystem intent, independent of the selected S3 LIST protocol.
+#[derive(Clone, Copy, Debug)]
+pub enum ListReason {
+    LookupParentPreload,
+    ImplicitDirectoryProbe,
+    FlatSubtree,
+    DelimiterPage,
+    AmbiguousPrefixProbe,
+    DirectoryEmpty,
+    Rename,
+    Other,
+}
+
 /// Bounded delivery owned by one admitted range producer.
 pub struct RangeSink {
     sender: tokio::sync::mpsc::Sender<(u64, Block)>,
@@ -161,6 +174,10 @@ pub trait Store: Send + Sync + 'static {
     async fn abort_upload(&self, key: &str, upload: &str) -> Result<()>;
     async fn copy(&self, source: &str, destination: &str, etag: &str) -> Result<String>;
     async fn delete(&self, key: &str) -> Result<()>;
+    /// Delete only the observed backing. Never emulate this with HEAD + DELETE.
+    async fn delete_if_match(&self, _key: &str, _etag: &str) -> Result<()> {
+        Err(Error::Unsupported("conditional DELETE".into()))
+    }
     async fn list(
         &self,
         prefix: &str,
@@ -179,6 +196,19 @@ pub trait Store: Send + Sync + 'static {
         _after: Option<&str>,
     ) -> Result<ListPage> {
         self.list(prefix, delimiter, token).await
+    }
+
+    /// Intent is diagnostic only. Stores without transport observations keep
+    /// their ordinary page/cursor behavior.
+    async fn list_page(
+        &self,
+        _reason: ListReason,
+        prefix: &str,
+        delimiter: Option<&str>,
+        token: Option<&str>,
+        after: Option<&str>,
+    ) -> Result<ListPage> {
+        self.list_after(prefix, delimiter, token, after).await
     }
 }
 
@@ -287,6 +317,9 @@ impl Store for s3::S3 {
     async fn delete(&self, key: &str) -> Result<()> {
         self.delete(key).await
     }
+    async fn delete_if_match(&self, key: &str, etag: &str) -> Result<()> {
+        self.delete_object(key, Some(etag)).await
+    }
     async fn list(
         &self,
         prefix: &str,
@@ -303,6 +336,17 @@ impl Store for s3::S3 {
         after: Option<&str>,
     ) -> Result<ListPage> {
         self.list_after(prefix, delimiter, token, after).await
+    }
+    async fn list_page(
+        &self,
+        reason: ListReason,
+        prefix: &str,
+        delimiter: Option<&str>,
+        token: Option<&str>,
+        after: Option<&str>,
+    ) -> Result<ListPage> {
+        self.list_page(reason, prefix, delimiter, token, after)
+            .await
     }
 }
 pub mod auth;

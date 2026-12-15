@@ -100,10 +100,7 @@ impl CachedMetadata {
 
     pub(crate) fn encoding_bytes(&self) -> usize {
         self.iter()
-            .map(|(key, value)| {
-                16 * (key.len() + value.len() + 16)
-                    + 8 * (std::mem::size_of::<(String, String)>() + crate::metadata_budget::LINKS)
-            })
+            .map(|(key, value)| crate::metadata_budget::encoded_attribute_bytes(key, value.len()))
             .sum()
     }
 

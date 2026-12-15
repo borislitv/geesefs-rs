@@ -511,6 +511,16 @@ fn live_directory_handles_use_the_handle_budget_not_request_concurrency() {
             .map(|entry| entry.unwrap().file_name())
             .collect::<Vec<_>>();
         assert_eq!(names, ["file"]);
+        // Linux queues RELEASEDIR asynchronously. Verify actual handle retirement
+        // before unmount can abort the outstanding batch or destroy the adapter.
+        let root = fs.node(1).unwrap();
+        assert_eq!(root.state.lock().unwrap().opens, held.len() as u64);
+        drop(held);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while root.state.lock().unwrap().opens != 0 {
+            assert!(Instant::now() < deadline, "directory handles still pinned");
+            std::thread::yield_now();
+        }
     });
     assert_eq!(fs.node(1).unwrap().state.lock().unwrap().opens, 0);
 }
@@ -631,7 +641,7 @@ fn native_pressure_prefixes_advance_exhausted_pages_without_false_eof() {
 }
 
 #[test]
-#[ignore = "known flat-pressure progress gap; requires an explicitly authorized Linux FUSE fixture"]
+#[ignore = "requires an explicitly authorized Linux FUSE fixture"]
 fn native_flat_directory_retires_kernel_owners_before_the_next_backend_page() {
     let store = MemoryStore::new();
     // More names than the namespace budget, with no external inode owners.
@@ -665,8 +675,10 @@ fn native_flat_directory_retires_kernel_owners_before_the_next_backend_page() {
                 namespace.evictions,
                 namespace.capacity_failures
             );
+            let failures = namespace.capacity_failures;
             drop(namespace);
             assert!(output.status.success(), "{output:?}");
+            assert_eq!(failures, 0);
             assert!(output.stderr.is_empty(), "{output:?}");
             assert_eq!(
                 String::from_utf8(output.stdout)

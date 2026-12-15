@@ -5,6 +5,47 @@ and comparative performance remain **UNACCEPTED**. Detailed journals, failures,
 source/binary manifests and pre-cleanup documents stay in ignored evidence;
 measurement pages retain their original tables and source scopes.
 
+## v0.1.25: parallel L2 recovery and outgoing LIST attribution
+
+One scanner serialized independent region reads. Use 32 concurrent scans and the
+[upstream batched index](dependency-decisions.md#upstream-foyer-recovery--2026-12-15)
+on the existing media layout. The partition construction cost remains separate.
+Aggregate S3 counters could not identify which namespace operations sent LISTs;
+add [bounded page and attempt counters](metrics.md#list-attribution) at the
+transport hooks, including retries and fallback without double-counting pages.
+
+## v0.1.24: namespace, reader and writer progress
+
+Separate wire and emitted directory order, reject stale absence, and share cold
+lookups. Reject read-only writes before copying, skip multipart expiry on RO and
+validate explicit response ETags. Clip speculative ranges, limit recovery traffic,
+overlap source gaps with disk work and group admitted spill fences. Seek sparse
+overlaps directly and finish independent flushes after a conflict. Use one SDK TLS
+connector and system allocation counters. Foyer remains the published 0.22.6;
+see [open work](next-work.md) for startup, recovery and acceptance limits.
+
+Follow-up: keep cold misses within the waiting group, preserve marker freshness
+and avoid type resolution or ordered lookahead for directory emptiness. Snapshot
+pending deletes and dirty names together, revalidate rejected delete intents,
+and share charged extent trees until a writer edits a pinned generation. Rust
+source API: `Namespace.tombstones` is private to enforce expiry order (use
+`hidden`); `WriterState.extents` exposes read-only map access through `Extents`.
+After a burst the empty tombstone table releases its peak allocation. S3
+extensions now use native trust roots like the SDK. Known objects require
+`Store::delete_if_match` for unlink; the default refuses an unsafe fallback.
+
+Under flat-directory pressure, a single notification worker could fall behind
+kernel lookups. Bound parallel invalidations and shorten pressure frames; use
+Moka LRU for directory pages so already consumed hot pages do not force the next
+kernel frame to repeat LIST. Keep real FORGET ownership and original TTLs.
+Overlapping cursors used to duplicate even the first cold LIST. Share the
+in-flight page key and revalidate each remainder on wake-up.
+
+Under an explicit metadata limit, disjoint writes could exhaust even the space
+needed to read or flush that file. Check serial upload headroom before accepting
+the write, including the transition from a committed prefix to PATCH or full
+upload. Charge snapshots by their own retained fields instead of inode size.
+
 ## v0.1.23: keep validated L2 reads available during slow population
 
 A background spill waits for Foyer's flush and reclaim work across the store.

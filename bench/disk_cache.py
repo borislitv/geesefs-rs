@@ -816,12 +816,12 @@ def measured_run(binary, fixture, work, record, config, group_root, output):
                 after = native_snapshot(port, config, output, label + '-measured-after', require_adapter=record['arm'] == 'candidate')
                 metrics.update(cpu_efficiency(sampler.metrics(), transferred=metrics['bytes'], operations=metrics['operations']))
                 record['fixture_accounting'] = fixture_sampler.metrics() if fixture_sampler is not None else dict(available=False)
-                allocator_peak, allocator_steady, effective = allocator_snapshot(stats, start_ns, end_ns)
+                allocator_peak, allocator_steady, effective, definition = allocator_snapshot(stats, start_ns, end_ns)
                 metrics.update(allocator_peak_bytes=allocator_peak, allocator_steady_bytes=allocator_steady)
                 # Keep observed resources even when a workload's state gate fails.
                 record.update(metrics=metrics, cache_before=before, cache_after=after,
                     daemon_io_before=io_before, daemon_io_after=io_after,
-                    effective_budgets=effective,
+                    effective_budgets=effective, allocator_definition=definition,
                     cpu_counters={'before': sampler.cpu.before, 'after': sampler.cpu.after},
                     effective_cgroup_limits={name: (group / name).read_text().strip() for name in ['cpu.max', 'memory.max']},
                     l1_residency_scope='pre/post visible retained bytes and idle-flush loan bytes, not peak backing allocation; effective L1 policy is an upper bound including loans; Ready selected victims may exclude the idle flush lane')
@@ -877,6 +877,10 @@ def summarize(records, config, pairs, controls):
     for workload in config['workloads']:
         for state in config['states'] if workload in READS else ['normal']:
             group_errors = []
+            definitions = compare.allocator_definitions(
+                (r for r in records if r['workload'] == workload and r['state'] == state), 'arm')
+            comparable = definitions.get('baseline') and all(
+                value == definitions['baseline'] for value in definitions.values())
             ratios, aa = {key: [] for key in METRICS}, {key: [] for key in METRICS}
             for pair in range(max(pairs, controls)):
                 base, candidate, control = [indexed.get((workload, state, pair, arm))
@@ -914,6 +918,8 @@ def summarize(records, config, pairs, controls):
                         except (KeyError, RuntimeError) as error:
                             group_errors.append(f'missing/invalid state/preparation evidence: {error}')
                     for name in METRICS:
+                        if name.startswith('allocator_') and not comparable:
+                            continue
                         left, right = other.get('metrics', {}).get(name), base.get('metrics', {}).get(name)
                         if (type(left) not in (int, float) or type(right) not in (int, float)
                                 or not math.isfinite(left) or not math.isfinite(right) or left <= 0 or right <= 0):
@@ -938,7 +944,9 @@ def summarize(records, config, pairs, controls):
                         budgets.append(budget_comparison(base.get('effective_budgets') or {}, candidate.get('effective_budgets') or {}, config['memory_limit_mb']))
                     except RuntimeError as error:
                         group_errors.append(str(error))
-            group = {name: assess(ratios[name], aa[name], margin=config.get('non_inferiority_margins', {}).get(name))
+            group = {name: (dict(status='incomparable', ratios=[], pairs=0, controls=0)
+                            if name.startswith('allocator_') and not comparable else
+                            assess(ratios[name], aa[name], margin=config.get('non_inferiority_margins', {}).get(name)))
                      for name in METRICS}
             summaries[f'{workload}/{state}'] = group
             for name, result in group.items():
@@ -946,6 +954,7 @@ def summarize(records, config, pairs, controls):
                 allowed = ['improved'] if name in targets else ['improved', 'non_inferior', 'within_noise']
                 if result['status'] not in allowed:
                     group_errors.append(f'{workload}/{state}/{name}: {result["status"]}')
+            group['allocator_definitions'] = definitions
             if state.endswith('cold_requested'):
                 summaries[f'{workload}/{state}']['cold_state_evidence'] = dict(
                     qualified=False, status='advisory/uncontrolled', errors=sorted(set(group_errors)))

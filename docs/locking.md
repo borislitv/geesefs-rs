@@ -12,6 +12,8 @@ The package continues to forbid unsafe code and uses safe dependency APIs only.
 | --- | --- | --- |
 | `Namespace` | One name/transaction mutex; inode owners in a private Papaya weak index | Inode resolution does not acquire it. Flush/ancestor checks use dirty indexes. Directory scans seek children and yield every 128 steps. Rename scans only its source bindings. Eviction does not wait for an inode state acquired by a concurrent resolver. |
 | Active fill chunks | Per-producer immutable owners under a short mutex | Only subscribed readers can share published chunks; registry ownership ends with the producer. Followers obtain output admission before waiting with these owners. If admission would queue, release the subscription first so it cannot pin bytes needed by an earlier FIFO request. |
+| Cold lookup and page flights | Register under the namespace lock; retire with the flights mutex alone | Subscribers wait outside both locks. Lookups recheck the outcome; page waiters recheck the cache once with their own cursor. Mutations take their own observation and skip an already owned preload. |
+| Pending spill batch | Short mutex over admitted copies and jobs | Take the complete group before any native enqueue. No lock spans enqueue, wait or shutdown. |
 | FUSE file/directory registries | Separate short map transactions; clone owners before using them | File release drops its owner outside the registry. Directory open no longer waits for inode state or writes a reply while holding its registry. A shared file-handle lookup still takes a short registry lock. |
 | FUSE admission | Closing flag plus fast try-acquisition; a saturated fixed receiver waits on the existing semaphore after unlocking | At most one pending callback per receiver, with WRITE input still ingress-funded. The same absolute deadline covers admission and execution. Async owners retain permits through post-reply work; shutdown drains them even if not yet scheduled. |
 | FUSE handle admission | One owned semaphore for files and directories, bounded by `entry_limit` | Idle open handles do not consume request concurrency. Directory owners pin their inode and release its open count only on actual destruction; shutdown drains the registry after requests finish. Permits and byte charges follow the same owner. |
@@ -28,14 +30,14 @@ and inode-state locks; validation and extent/generation publication stay atomic.
 
 | Field(s) | Critical section / await boundary | Assessment |
 | --- | --- | --- |
-| `Inode::state` | Metadata, generation, counters, sparse extents and upload reconciliation; no network await | Necessary atomic object state. Snapshots/commit may clone or filter up to the configured extent/cut bounds; a heavily mutated single inode can contend. Namespace-to-state transactions can propagate this delay to name operations. |
+| `Inode::state` | Metadata, generation, counters, sparse extents and upload reconciliation; no network await | Snapshots share immutable extent backing. Editing a pinned generation copies the funded tree; commit may filter newer writes. A heavily mutated inode can still delay namespace-to-state transactions. |
 | `Inode::flush` | Async per-object commit/rename/delete gate, deliberately spans backend I/O | Serializes conflicting durability operations, not independent files. Multi-inode rename acquires gates in inode order. Removing it would weaken commit/delete ordering. |
 | `Inode::preload` | Async per-directory single-flight, spans LIST and yielding admission | The namespace mutex is released between bounded scan batches. Publication rechecks epoch/binding after each admission; same-directory waiters remain subject to the request deadline. |
 | `Inode::pattern`, `OpenFile::pattern` | Small adaptive-history updates, at most 64 samples | Per-handle policy in normal FUSE reads; legacy inode-only API has a per-inode pattern. No backend work or payload copy under the lock. |
 | `Inode::read_fills` | Register/query/retire in-flight intervals; notify followers | Short per-inode registry transactions; published owners have a separate per-producer mutex. Overlapping same-generation reads wait after unlocking; disjoint fills proceed independently. No registry entry survives producer completion/error/cancellation. |
 | FUSE `Directory` cursor | Async per-open-handle pagination/cookie gate, spans LIST and bounded attribute refresh | Same-handle readdir is serialized to preserve cursor semantics; separate handles are independent. Attribute requests within a PLUS page overlap while replies retain cookie/name order. |
 | FUSE `notifier` | Clone configured sender before kernel notification | Actual potentially blocking notification runs on a separately admitted blocking worker without the mutex. |
-| FUSE `namespace_retirement_scan` | One finite high-water cursor, serialized with the existing notification slot | Inspect at most 128 nodes, try-lock state, retain only shared names. Release namespace/state/scan guards before notification. Never await a related parent invalidation from lookup/readdir; it can need the kernel lock held for that reply. |
+| FUSE `namespace_retirement_scan` | One serialized high-water cursor, up to eight detached batches; file retirement and shutdown take all slots | Inspect at most 128 nodes per batch, try-lock state, retain only shared names. Release namespace/state/scan guards before notification. Never await a related parent invalidation from lookup/readdir; it can need the kernel lock held for that reply. |
 | FUSE `shutdown_error` | Terminal diagnostic publication/take | Not a request hot path. |
 | `RangeSink::owner` | Split an already admitted reservation | Per-producer, no allocation or channel send while locked. Channel backpressure happens after release. |
 | `IamProvider::cache` | Async single-flight token refresh, spans timeout-bounded HTTP | Cold/expired IAM identity requests can share a network wait. Cached credentials return promptly; this does not block executor threads or apply to other authentication modes. |
@@ -56,12 +58,11 @@ Metrics use try-lock snapshots and return unavailable instead of joining a queue
   `FORGET` catches up with new kernel ownership. The over-capacity flat native
   traversal remains a failing progress gate; do not release fake lookup owners
   or publish an exhausted cached remainder as successful EOF.
-- Global tombstone expiry cleanup and some pending-prefix conflict checks still
-  scale with their own registries. Local directory scan chunks no longer trigger
-  whole-tombstone cleanup. Large move/delete transactions still cost their subtree.
-- A follower searches its active producer's published chunks and can compose a
-  fragmented result under that producer's mutex. It is not a global payload-cache
-  lock; profile large active windows and concurrent followers separately.
+- Tombstone cleanup pops only expired entries in fixed-lifetime insertion order.
+  A large simultaneous expiry can still cost one sweep. Pending-prefix checks
+  and large move/delete transactions still cost their registry or subtree.
+- A follower pins the requested chunk slices under the producer mutex and copies
+  outside it. Profile large active windows and concurrent followers separately.
 - Namespace publication/preload/page validation can process a bounded backend
   page and acquire object-local state. Sustained writer/metadata pressure and
   same-inode fragmentation need target-environment hold/wait profiles.

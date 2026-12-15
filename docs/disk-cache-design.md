@@ -1,7 +1,7 @@
 # Persistent payload cache and active read ownership
 
-The application has no retained clean RAM payload cache. The 2026-11-17 contract
-uses unmodified crates.io Foyer with its native hash index and enabled reinsertion.
+The application has no retained clean RAM payload cache. It uses unmodified
+upstream Foyer with its native hash index and enabled reinsertion.
 This supersedes the former fork and L1 victim-cache design. Full compatibility,
 inventory turnover and performance/production acceptance remain separate gates.
 
@@ -26,7 +26,8 @@ The writer flush reserve is never lent to clean readers.
 
 ## Supported library reuse
 
-The locked Foyer packages are version 0.22.6 from crates.io. Foyer owns persistent
+The [locked Git revision](dependency-decisions.md#upstream-foyer-recovery--2026-12-15)
+includes parallel recovery after the 0.22.6 release. Foyer owns persistent
 record I/O, the sharded HashMap, regions, checksums, recovery and reclamation.
 The adapter uses public `Store::{load,enqueue,wait}` with a bounded copy/job pool,
 region picker and passive memory `Piece` source. Void enqueue is an offer, not an
@@ -34,6 +35,16 @@ admission or publication receipt; `may_contains` is only a hint, including pendi
 Keeper work. No custom index or shadow occupancy map is maintained.
 The selected runtime engine is Psync, not io-uring merely because that crate is
 present in the lockfile.
+
+`BlockEngineConfig::with_recover_concurrency(32)` allows up to 32 simultaneous
+block scans and up to 32 shard-installation tasks per batch. The dedicated Tokio
+runtime has a 32-thread blocking ceiling for Psync and four async workers so
+shard work can run concurrently without keeping 32 async workers alive after
+startup. The phases precede serving; neither changes read or spill admission.
+The native index still uses 64 shards. Scan results are retained until errors
+are aggregated; roughly 32 MiB installation batches and their per-shard copies
+bound temporary installation buffers only, not total recovery or index memory.
+Partition construction still precedes the parallel scan.
 
 Foyer memory `get_or_fetch` coalesces exact keys, starts an independently owned
 producer and exposes the result after producer completion. That contract does
@@ -60,6 +71,11 @@ request can deadlock that request. Generation checks still apply before reuse.
 While the producer is still admitting its complete window, followers instead wait
 without output permits so they cannot consume the producer's required capacity.
 
+Only required overlap makes a reader subscribe. Clip optional coverage to the
+adjacent free interval before recording the admitted window. Followers seek the
+first covering published chunk by offset, verify contiguous coverage and pin
+immutable slices before releasing the mutex for composition.
+
 Read-ahead remains bounded by the existing byte/task budget. A per-handle bounded
 planned-interval hint avoids sliding an entire speculative window on every small
 sequential read. It is not proof of cache coverage: required bytes always consult
@@ -74,6 +90,15 @@ entire earlier file prefix as already planned.
 The first eligible validated source fill starts a proven-new deferred tier.
 Existing inventory recovers on attachment. Mere lookup, metrics scraping and
 writer flushes do not start or populate an unused fresh tier.
+
+During recovery fetch required spans only and skip optional population waits.
+This bounds speculative traffic but repeated small reads before Ready can issue
+more GETs than a populated window. Measure startup separately from Ready misses.
+Classify the immutable path outside locks; verify the key and generation after
+waits. Poll each admitted Foyer load once inline: an immediate miss can extend
+the current gap without a task switch. Transfer pending work and its permits to
+an owned task before yielding. A known missing prefix may start its GET while
+the next disk block is still pending. Only validated hits update recency.
 
 Populate from validated source chunks independently of RAM pressure. Split larger
 backings into records of at most 128 KiB without retaining a whole backing in the
@@ -129,9 +154,11 @@ Bounded approximate-recency/second-chance region selection and hot-record
 reinsertion use public library hooks. Some hits can be lost during best-effort
 recovery after reinsertion; returned bytes must still validate. Region reclamation
 is not a per-record LRU or a count of complete cached files. An optional enqueue
-waits on the store's flush and reclaim work, not a per-record write receipt. If
+shares one wait with records already admitted to the same batch. Seal the batch,
+enqueue every member, then wait on flush and reclaim work. This is not a
+per-record write receipt. If
 that wait lasts 30 seconds, the adapter reports a spill timeout and keeps serving
-validated hits. Each late wait keeps its original spill permit: more fills can
+validated hits. Each late wait keeps every original spill permit: more fills can
 be dropped under pressure, but do not queue unbounded native waits. Progress
 releases the permit without reopening the store. A persistent shortage of clean
 regions does not imply that existing records are unreadable.

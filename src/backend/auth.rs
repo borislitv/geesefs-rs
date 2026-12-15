@@ -54,6 +54,7 @@ impl IamProvider {
         let url=config.iam_url.clone().unwrap_or_else(|| match config.iam_flavor { IamFlavor::Gcp=>"http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/token",IamFlavor::Imds=>"http://169.254.169.254/latest/meta-data/iam/security-credentials/default" }.into());
         Ok(Arc::new(Self {
             client: reqwest::Client::builder()
+                .tls_built_in_native_certs(false)
                 .no_proxy()
                 .timeout(config.http_timeout)
                 .redirect(reqwest::redirect::Policy::none())

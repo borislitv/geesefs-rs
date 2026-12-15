@@ -2,12 +2,12 @@
 use super::{DiskKey, key::DiskValue};
 use foyer::{
     BlockEngineConfig, Device, Engine, EngineBuildContext, EngineConfig, HybridCacheProperties,
-    Load, PieceRef, StorageFilterResult,
+    Load, PieceRef, Statistics, StorageFilterResult,
 };
 use futures_util::future::BoxFuture;
 use std::sync::{
     Arc, Mutex, Weak,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 type Native = dyn Engine<DiskKey, DiskValue, HybridCacheProperties>;
@@ -16,6 +16,7 @@ type Native = dyn Engine<DiskKey, DiskValue, HybridCacheProperties>;
 pub struct TestGate {
     pub hold_reads: AtomicBool,
     pub fail_read: AtomicBool,
+    pub waits: AtomicUsize,
     pub entered: tokio::sync::Semaphore,
     pub release: tokio::sync::Semaphore,
     flush: foyer_storage::test_utils::Switch,
@@ -28,6 +29,7 @@ impl TestGate {
         Arc::new(Self {
             hold_reads: AtomicBool::new(false),
             fail_read: AtomicBool::new(false),
+            waits: AtomicUsize::new(0),
             entered: tokio::sync::Semaphore::new(0),
             release: tokio::sync::Semaphore::new(0),
             flush: foyer_storage::test_utils::Switch::default(),
@@ -97,7 +99,8 @@ impl EngineConfig<DiskKey, DiskValue, HybridCacheProperties> for GateConfig {
             self.gate.before_read().await?;
             let inner: Arc<Native> = Box::new(self.config).build(context).await?;
             *self.gate.engine.lock().unwrap() = Some(Arc::downgrade(&inner));
-            *self.gate.device.lock().unwrap() = Some(Arc::downgrade(inner.device()));
+            let device = inner.device().expect("BlockEngine must own a device");
+            *self.gate.device.lock().unwrap() = Some(Arc::downgrade(device));
             Ok(Arc::new(GateEngine {
                 inner,
                 gate: self.gate,
@@ -113,8 +116,11 @@ struct GateEngine {
 }
 
 impl Engine<DiskKey, DiskValue, HybridCacheProperties> for GateEngine {
-    fn device(&self) -> &Arc<dyn Device> {
+    fn device(&self) -> Option<&Arc<dyn Device>> {
         self.inner.device()
+    }
+    fn statistics(&self) -> &Arc<Statistics> {
+        self.inner.statistics()
     }
     fn filter(&self, hash: u64, size: usize) -> StorageFilterResult {
         self.inner.filter(hash, size)
@@ -146,6 +152,7 @@ impl Engine<DiskKey, DiskValue, HybridCacheProperties> for GateEngine {
         self.inner.destroy()
     }
     fn wait(&self) -> BoxFuture<'static, ()> {
+        self.gate.waits.fetch_add(1, Ordering::SeqCst);
         self.inner.wait()
     }
     fn close(&self) -> BoxFuture<'static, foyer::Result<()>> {

@@ -241,11 +241,13 @@ impl std::ops::Index<&str> for Xattrs {
 /// compound their expansion: both key buffers together fit below 12 * key.len(),
 /// and the value buffer below 6 * value.len(). Sixteen also covers empty-string
 /// minimum capacities; entry allowances cover both maps during transfer.
+pub(crate) fn encoded_attribute_bytes(key: &str, value_len: usize) -> usize {
+    16 * (key.len() + value_len + 16) + 8 * (size_of::<(String, String)>() + LINKS)
+}
+
 pub(crate) fn encoding_bytes(map: &BTreeMap<String, Vec<u8>>) -> usize {
     map.iter()
-        .map(|(key, value)| {
-            16 * (key.len() + value.len() + 16) + 8 * (size_of::<(String, String)>() + LINKS)
-        })
+        .map(|(key, value)| encoded_attribute_bytes(key, value.len()))
         .sum()
 }
 

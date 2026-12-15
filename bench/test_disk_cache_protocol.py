@@ -78,7 +78,7 @@ class Contracts(unittest.TestCase):
                  patch.object(disk.capacity_population, 'populate', return_value=dict(byte_correct=True)), \
                  patch.object(disk, 'io_counters', side_effect=lambda _: dict(read_bytes=counter['value'],
                       write_bytes=2 * counter['value'], syscr=counter['value'], syscw=counter['value'])), \
-                 patch.object(disk, 'allocator_snapshot', return_value=(0, 0, {})):
+                 patch.object(disk, 'allocator_snapshot', return_value=(0, 0, {}, None)):
                 disk.measured_run('/external-daemon', fixture, root, record, config, root, output)
             self.assertEqual(record['daemon_io_delta']['read_bytes'], 100)
             self.assertEqual(record['daemon_io_delta']['write_bytes'], 200)

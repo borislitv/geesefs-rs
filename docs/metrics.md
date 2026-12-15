@@ -59,8 +59,8 @@ Counters reset on daemon restart. Gauges are observations, not a globally atomic
 transaction. Labels use fixed application vocabularies: payload `lane` is
 `data`, `ingress`, `flush`; diagnostics add the finite labels below. No pathname,
 object key, bucket, errno number, inode, client or request ID becomes a label.
-There are fewer than 1,000 numeric series per instance with the current vocabulary,
-independent of namespace size. Event/HTTP-attempt series appear on first use.
+Series counts are independent of namespace size. Event, LIST and HTTP-attempt
+series appear on first use.
 `geesefs_diagnostics_enabled` distinguishes detailed and basic-only observations.
 
 Scraping never walks inode contents, refreshes TTLs, changes LRU recency, admits
@@ -96,7 +96,7 @@ omitted, not fabricated zero occupancy or a successful Ready observation.
 | Metric | Meaning |
 | --- | --- |
 | `geesefs_disk_cache_funding_bytes` | Fixed payload-budget deduction; not measured heap or RSS |
-| `geesefs_disk_cache_eligibility_decisions_total{reason}` | Sixteen fixed required-window decisions/observations; excludes optional population. Contention can be followed by successful eligibility |
+| `geesefs_disk_cache_eligibility_decisions_total{reason}` | Sixteen fixed read-window observations. Namespace and inode contention include optional population checks (possibly several per window), and can be followed by successful eligibility |
 | `geesefs_disk_cache_read_fallbacks_total{reason}` | Thirteen fixed admission/I/O/validation outcomes; not mutually exclusive S3 misses |
 | `geesefs_disk_cache_active_read_jobs` / `geesefs_disk_cache_active_spill_jobs` | Actual independently funded owners, at most four reads and three spills; includes work outliving its observer |
 | `geesefs_disk_cache_queued_reads` | Key-free FIFO waiters charged to their read windows |
@@ -152,7 +152,7 @@ density, a count of complete cached objects, or evidence that every region has
 already been written. Exact useful payload bytes and distinct-object count remain
 unavailable (`payload_bytes` and `object_count` availability observations are zero).
 Native index occupancy and queued/active submission credits are not exposed by
-the released API. Their former gauges are removed, not reported as zero; nominal
+the upstream API. Their former gauges are removed, not reported as zero; nominal
 entries cannot substitute for actual occupancy or a fullness denominator.
 
 Request-correlated debug records include `l2_read_eligibility` and adapter
@@ -254,11 +254,13 @@ traffic valid. A reader without complete measurements contributes neither operan
 | `geesefs_namespace_capacity_failures_total` | Inode admission failures without an eligible victim |
 | `process_resident_memory_bytes` | Linux process RSS, not whole-cgroup memory |
 | `geesefs_process_cpu_seconds_total{mode="user"\|"system"}` | Daemon CPU seconds from Linux self stat; system includes this process's kernel execution, not all kernel/client/cgroup work |
-| `geesefs_jemalloc_allocated_bytes` | Allocated size classes in the default allocator |
-| `geesefs_jemalloc_active_bytes` / `geesefs_jemalloc_resident_bytes` | Active/allocator-resident page accounting |
-| `geesefs_jemalloc_mapped_bytes` / `geesefs_jemalloc_retained_virtual_bytes` | Allocator virtual mappings; retained virtual bytes are not physical memory |
-| `geesefs_jemalloc_metadata_bytes` | Allocator metadata pages |
-| `geesefs_system_requested_bytes` | System-allocator build only: sampled net requested Rust bytes, excluding native allocations/retention |
+| `geesefs_system_requested_bytes` | Sampled net requested Rust bytes, excluding native allocations/retention |
+
+Older jemalloc page and size-class gauges have no system-allocator equivalents.
+Do not zero-fill missing series or splice them into requested-byte histories.
+Library users must register `stats_alloc::INSTRUMENTED_SYSTEM` as their global
+allocator to measure process-wide Rust requests. An untouched provider returns
+null from `allocation_stats()` and contributes no requested-byte gauge.
 
 Namespace cardinality is not metadata heap size. Negative-entry contents and
 directory page contents are not scanned. Allocator observations reuse the
@@ -338,6 +340,8 @@ the histogram library uses an internal mutex, not lock-free recording.
 | `geesefs_s3_requests_total{operation,transport}` | SDK executions/extension retry loops reaching their first transport attempt; excludes retries and presigning |
 | `geesefs_s3_attempts_total{operation,transport}` | SDK before-transmit or extension HTTP send attempts, including retries; excludes presigning |
 | `geesefs_s3_retries_total{operation,transport}` | Attempts after the first in an SDK execution or extension retry loop |
+| `geesefs_s3_list_requests_total{repository,reason}` | Logical ListObjects pages reaching their first transport attempt; includes failures, counts retries and protocol fallback only once |
+| `geesefs_s3_list_attempts_total{repository,reason}` | Every SDK or extension ListObjects transport attempt, including retries and fallback |
 | `geesefs_s3_body_bytes_total` | GET bytes yielded by the SDK, including later rejected/unused bytes; not wire bytes |
 
 Operations are `get`, `head`, `list`, `put`, `copy`, `delete`, `patch`,
@@ -352,6 +356,36 @@ sending a TCP byte and is not a confirmed S3 receipt. SDK metadata and body
 retries differ; the stream itself is not transparently replayed by these counters.
 Body bytes and validated `geesefs_read_remote_bytes_total` have different
 boundaries. Neither counts TLS framing, retransmissions or direct nginx S3 work.
+
+### LIST attribution
+
+Both LIST counters use the existing before-transmit / HTTP send observations.
+Cache hits, coalesced waiters, invalid keys, failed presigning and multipart
+discovery add nothing. For example, an ext-v1 retry followed by a v1 fallback
+adds one logical LIST request and three LIST attempts. The original counter
+`geesefs_s3_requests_total{operation="list"}` records two transport executions.
+Summed LIST attempts match `geesefs_s3_attempts_total{operation="list"}` across
+transports. The `s3_list` stage also covers backend calls that never reach
+transport.
+
+`repository` classifies the first mount-relative directory component (optionally
+after `mirrors/`) by exact ASCII case-insensitive match. The fixed labels are
+`almalinux`, `alpine`, `altlinux`, `archlinux`, `centos`, `centos-stream`,
+`cpan`, `debian`, `debian-security`, `deepin`, `fedora`, `fedora-epel`, `gentoo-distfiles`,
+`gentoo-portage`, `jenkins`, `nodejs.org`, `pypi`, `rockylinux`, `ubuntu`, `ubuntu-ports`, `root` for
+the mount root and `other` for everything else. No arbitrary component, bucket,
+mounted S3 prefix or continuation token is exported.
+
+`reason` distinguishes `lookup_parent_preload`, `implicit_directory_probe`
+(including refresh), `flat_subtree`, `delimiter_page`, `pagination` (continuation
+or exclusive resume), `ambiguous_prefix_probe`, `directory_empty`, `rename` and
+`other` (unattributed backend calls). The initial flat scan has an empty wire
+prefix; its start-after directory identifies the repository, not a resumption.
+This gives at most 22 × 9 series per counter. To see the most active pairs:
+
+```promql
+topk(10, sum by (repository, reason) (rate(geesefs_s3_list_attempts_total[5m])))
+```
 
 ### Interpreting S3 offload
 

@@ -133,6 +133,7 @@ struct Inner {
     requests: Family<Labels, Counter>,
     attempts: Family<Labels, Counter>,
     retries: Family<Labels, Counter>,
+    lists: super::list::ListMetrics,
     body_bytes: Counter,
     active: Mutex<BTreeMap<u64, Weak<Trace>>>,
     next_log_ns: [AtomicU64; 3],
@@ -380,6 +381,7 @@ impl Diagnostics {
             requests: Family::default(),
             attempts: Family::default(),
             retries: Family::default(),
+            lists: super::list::ListMetrics::default(),
             body_bytes: Counter::default(),
             active: Mutex::new(BTreeMap::new()),
             next_log_ns: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -462,6 +464,9 @@ impl Diagnostics {
                 inner.retries.get_or_create(&labels).inc();
             } else {
                 inner.requests.get_or_create(&labels).inc();
+            }
+            if operation == "list" {
+                inner.lists.attempt(retry);
             }
             self.debug("s3_attempt", || serde_json::json!({"operation": operation, "transport": transport, "retry": retry}));
         }
@@ -599,6 +604,7 @@ impl Diagnostics {
             "Transmission attempts after the first in the same SDK execution or extension loop",
             inner.retries.clone(),
         );
+        inner.lists.register(registry);
         registry.register("geesefs_s3_body_bytes", "GET body bytes yielded by the SDK, including subsequently rejected or unused fragments; not TCP wire bytes", inner.body_bytes.clone());
         registry.register(
             "geesefs_diagnostic_logs_suppressed",

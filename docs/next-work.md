@@ -5,9 +5,21 @@ Overall status is **UNACCEPTED**. Completed mechanisms belong in
 measurements retain their own source and statistical scope. This page lists
 actionable gaps rather than repeating their execution history.
 
+## TODO: return Foyer to crates.io
+
+Replace the [upstream pin](dependency-decisions.md#upstream-foyer-recovery--2026-12-15)
+and remove the Git source exception once a release with #1296 passes the same
+media and progress checks. Track linear FileDevice partition accounting separately.
+Even in the pinned revision both `allocated` and `create_partition` sum the preceding partitions
+on each iteration of `BlockManager::open`. Measure construction, scan and index
+costs separately on retained and new media before adopting a published fix.
+Keep the current region layout, native index and source fallback. Do not patch
+or fork Foyer. Recheck mandatory fs4 and intrusive-collections dependencies on
+the next upgrade, reinsertion recovery and progress with no clean regions.
+
 ## 1. Sustained read-only functionality and memory
 
-The [2026-11-13 operator scope](project-brief.md#current-operator-scope--2026-11-13)
+The [2026-11-13 operator scope](project-brief.md#previous-operator-scope--2026-11-13)
 authorizes the next release and the existing withdrawn-reader update. Finish its
 same-inventory L2 overflow test and repeat a complete `du`, using real files and
 independent current-source/FUSE hashes for approximately 2% of read events.
@@ -64,8 +76,9 @@ a separately recorded phase after the frozen workload; preserve inventory and
 verify recovery/independent bytes. Streaming zstd is an inspection topic, not an
 enabled codec or accepted memory/performance improvement.
 
-Resolve the strict `native_flat_directory_retires_kernel_owners_before_the_next_backend_page`
-progress gate before claiming complete traversal at the configured count bound.
+Recheck `native_flat_directory_retires_kernel_owners_before_the_next_backend_page`
+on the target kernel before claiming complete traversal at the configured bound.
+Measure the extra LOOKUP/HEAD work when a client stats evicted names after listing.
 Active-page ownership, exhausted-remainder cursor progress and independent handle
 admission have isolated regression controls, but detached invalidation does not
 guarantee that real kernel `FORGET` keeps pace. Preserve successful-partial-output,

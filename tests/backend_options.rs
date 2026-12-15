@@ -1583,6 +1583,88 @@ async fn initialization_falls_back_once_to_sigv2_and_uses_detected_region_withou
     assert!(r[2].headers["authorization"].contains("/eu-west-1/s3/aws4_request"));
 }
 #[tokio::test]
+async fn sdk_and_extension_verify_the_same_private_ca() {
+    use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
+
+    const CHILD: &str = "GEESEFS_TLS_FIXTURE_PORT";
+    if let Ok(port) = std::env::var(CHILD) {
+        let endpoint = format!("https://127.0.0.1:{}", port.parse::<u16>().unwrap());
+        let wrong_name = endpoint.replace("127.0.0.1", "localhost");
+        let strict = config(&wrong_name, &["--list-type=ext-v1"]);
+        let mismatch = store(&wrong_name, &strict);
+        assert!(mismatch.head("file").await.is_err());
+        assert!(mismatch.list("", None, None).await.is_err());
+        let c = config(&endpoint, &["--list-type=ext-v1"]);
+        let s = store(&endpoint, &c);
+        assert_eq!(s.head("file").await.unwrap().size, 3);
+        assert!(s.list("", None, None).await.unwrap().objects.is_empty());
+        return;
+    }
+
+    let work = tempfile::tempdir().unwrap();
+    let mut ca = CertificateParams::new(Vec::new()).unwrap();
+    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca.distinguished_name.push(DnType::CommonName, "test root");
+    let key = KeyPair::generate().unwrap();
+    let roots = work.path().join("ca.pem");
+    std::fs::write(&roots, ca.self_signed(&key).unwrap().pem()).unwrap();
+    let leaf = CertificateParams::new(vec!["127.0.0.1".into()]).unwrap();
+    let cert_key = KeyPair::generate().unwrap();
+    let cert = leaf.signed_by(&cert_key, &Issuer::new(ca, key)).unwrap();
+    let server = Server::https(
+        "127.0.0.1:0",
+        tiny_http::SslConfig {
+            certificate: cert.pem().into_bytes(),
+            private_key: cert_key.serialize_pem().into_bytes(),
+        },
+    )
+    .unwrap();
+    let port = server.server_addr().to_ip().unwrap().port();
+    let task = std::thread::spawn(move || {
+        for body in [
+            "abc",
+            "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>",
+        ] {
+            let request = server
+                .recv_timeout(Duration::from_secs(8))
+                .unwrap()
+                .unwrap();
+            if request.method() != &tiny_http::Method::Head {
+                assert!(request.url().contains("list-type=ext-v1"));
+            }
+            request
+                .respond(
+                    Response::from_string(body)
+                        .with_header(Header::from_bytes("ETag", "tls").unwrap()),
+                )
+                .unwrap();
+        }
+    });
+    // Install trust in this child only, before either TLS connector initializes.
+    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+    child
+        .args([
+            "--exact",
+            "sdk_and_extension_verify_the_same_private_ca",
+            "--nocapture",
+        ])
+        .env_clear()
+        .env("SSL_CERT_FILE", roots)
+        .env(CHILD, port.to_string())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(12), child.output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    task.join().unwrap();
+}
+
+#[tokio::test]
 async fn insecure_tls_is_explicit_and_streams_raw_gzip_sdk_and_extension_bodies() {
     use std::io::Write;
     let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
@@ -1646,10 +1728,16 @@ async fn insecure_tls_is_explicit_and_streams_raw_gzip_sdk_and_extension_bodies(
             request.respond(response).unwrap();
         }
     });
-    let strict = config(&endpoint, &[]);
+    let strict = config(&endpoint, &["--list-type=ext-v1"]);
     assert!(
         store(&endpoint, &strict).head("file").await.is_err(),
         "self-signed certificate must not be trusted by default"
+    );
+    assert!(
+        store(&endpoint, &strict)
+            .list("", None, None)
+            .await
+            .is_err()
     );
     let c = config(&endpoint, &["--no-verify-ssl", "--list-type=ext-v1"]);
     let s = store(&endpoint, &c);

@@ -62,7 +62,7 @@ pub(super) fn register(registry: &mut Registry, fs: &Filesystem, snapshot: &Snap
             .inc_by(counts[reason as usize]);
     }
     registry.register("geesefs_disk_cache_eligibility_decisions",
-        "Required read-window eligibility only, not optional fill population; contention may be resolved without fallback; fixed closed reasons",
+        "Read-window eligibility observations; contention also includes optional population and may resolve without fallback",
         decisions);
 }
 

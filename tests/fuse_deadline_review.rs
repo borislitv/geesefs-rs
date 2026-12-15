@@ -9,10 +9,6 @@ use std::{
 };
 
 #[global_allocator]
-#[cfg(not(feature = "system-allocator"))]
-static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
-#[global_allocator]
-#[cfg(feature = "system-allocator")]
 static ALLOCATOR: &stats_alloc::StatsAlloc<std::alloc::System> = &stats_alloc::INSTRUMENTED_SYSTEM;
 
 /// Exercise fuser's real parsing, reply ownership and Drop without a kernel mount.
@@ -942,6 +938,23 @@ fn admission_and_execution_share_one_deadline_on_a_driven_current_thread_runtime
             .await
             .unwrap();
     });
+}
+
+#[test]
+fn read_only_write_returns_erofs_even_without_ingress_capacity() {
+    let (runtime, store, fs) = configured_fixture(|config| {
+        config.mount_options = vec!["ro".into()];
+    });
+    store.seed("file", b"original");
+    let ino = runtime.block_on(fs.lookup(1, "file")).unwrap().ino;
+    let mut session = Session::new(fs.clone(), &runtime);
+    let handle = open(&mut session, ino);
+    let request = write(&mut session, ino, handle, b"change", libc::O_RDWR);
+    let reply = session.receive();
+    assert_eq!((unique(&reply), errno(&reply)), (request, -libc::EROFS));
+    assert_eq!(fs.ingress.limit(), 0);
+    assert_eq!(store.bytes("file"), b"original");
+    session.close();
 }
 
 #[test]
@@ -2504,7 +2517,7 @@ fn observer_cost_diagnostic() {
             "latencies_ns": latencies, "p50_ns": percentile(50), "p95_ns": percentile(95), "p99_ns": percentile(99),
             "backend_heads": heads, "backend_reads": reads, "scrape_mean_ns": scrape_ns,
             "scrape_bytes": scrape_bytes, "series": series,
-            "allocator": if cfg!(feature = "system-allocator") { "system" } else { "jemalloc" },
+            "allocator": "system",
             "process_status": std::fs::read_to_string("/proc/self/status").unwrap().lines()
                 .filter(|line| line.starts_with("VmRSS:") || line.starts_with("VmHWM:")).collect::<Vec<_>>(),
             "allocation": geesefs_rs::metrics::allocation_stats(),

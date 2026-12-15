@@ -40,6 +40,28 @@ class PublicSourceAudit(unittest.TestCase):
                     violations(metadata, self.manifest, self.root),
                 )
 
+    def test_only_exact_upstream_foyer_packages_and_commit_are_allowed(self):
+        revision = "66753449513d2292e702f0ad66dea2b173a52702"
+        url = "git+https://github.com/foyer-rs/foyer"
+        source = f"{url}?rev={revision}#{revision}"
+        dependency = self.metadata["packages"][1]
+        for name in ["foyer", "foyer-common", "foyer-memory", "foyer-opendal", "foyer-storage", "foyer-tokio"]:
+            dependency.update(name=name, source=source)
+            self.assertEqual(violations(self.metadata, self.manifest, self.root), [])
+        for name, origin in [
+            ("foyer", f"{url}?branch=main#{revision}"),
+            ("foyer", f"{url}?rev={revision[:7]}#{revision}"),
+            ("foyer", f"{url}?rev={revision}#{'f' * 40}"),
+            ("foyer", source.replace("foyer-rs/", "other/")),
+            ("foyer-storage", PUBLIC_REGISTRY),
+            ("unrelated", source),
+            ("foyer-extension", source),
+            ("foyer-bytesize", source),
+        ]:
+            with self.subTest(name=name, source=origin):
+                dependency.update(name=name, source=origin)
+                self.assertTrue(violations(self.metadata, self.manifest, self.root))
+
     def test_unsafe_policy_cannot_be_relaxed(self):
         for policy in ["allow", "warn", "deny", None]:
             manifest = {"lints": {"rust": {"unsafe_code": policy}}}

@@ -13,7 +13,8 @@ Copyright 2021 Yandex LLC
 Copyright 2019 Databricks
 
 No internal Arcadia source or library is included. Rust dependencies retain
-their respective licenses in the public crate distributions. See
+their respective licenses in the public upstream sources. Foyer is used
+unmodified from https://github.com/foyer-rs/foyer (Apache License 2.0). See
 docs/dependency-decisions.md and Cargo.lock for source/provenance details.
 Binary distributions must include the generated third-party license collection
 and retained dependency-source notices described in docs/distribution.md.

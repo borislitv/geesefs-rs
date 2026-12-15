@@ -34,7 +34,7 @@ async fn engine(directory: &Path, flush: Switch) -> Cache {
         .with_block_size(256 * 1024)
         .with_buffer_pool_size(512 * 1024)
         .with_submit_queue_size_threshold(1024 * 1024)
-        .with_recover_concurrency(1)
+        .with_recover_concurrency(32)
         .with_flushers(1)
         .with_reclaimers(1)
         .with_flush_switch(flush);
@@ -83,6 +83,11 @@ async fn equal_hash_different_full_keys_never_alias_bytes() {
         )
         .await;
         assert!(cache.storage().load("object-b").await.unwrap().is_miss());
+        // Two such records cannot share a 256 KiB block. Span more than a
+        // scanner wave: the newest sequence must win regardless of I/O order.
+        for i in 0..33 {
+            put(&cache, &format!("collision-{i}"), &vec![i; 128 * 1024]).await;
+        }
         put(&cache, "object-b", b"second object's different bytes").await;
         // A hash collision may evict A, but must never return B as A.
         if let Some((key, value)) = cache.storage().load("object-a").await.unwrap().kv() {
@@ -93,6 +98,14 @@ async fn equal_hash_different_full_keys_never_alias_bytes() {
         drop(cache);
         let cache = engine(dir.path(), Switch::default()).await;
         assert!(cache.storage().load("object-a").await.unwrap().is_miss());
+        assert!(
+            cache
+                .storage()
+                .load("collision-32")
+                .await
+                .unwrap()
+                .is_miss()
+        );
         assert_eq!(
             cache
                 .storage()

@@ -21,6 +21,7 @@ use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 
+use super::ListReason;
 use super::cache_scope::{CacheBypass, CacheScope, NamespaceHash, encryption_context};
 use super::extended_list::{ListPage, ListedObject, MAX_PAGE_ENTRIES};
 use crate::{
@@ -31,6 +32,19 @@ use crate::{
 };
 
 const READ_CHUNK_BYTES: usize = crate::read::READ_BLOCK_BYTES;
+
+fn extension_client(timeout: Duration, insecure: bool) -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        // Follow the SDK's native S3 trust store, including SSL_CERT_FILE.
+        .tls_built_in_webpki_certs(false)
+        .tls_built_in_native_certs(!insecure)
+        .danger_accept_invalid_certs(insecure)
+        .timeout(timeout)
+        .gzip(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| Error::Config("extension HTTP client initialization failed".into()))
+}
 
 // The extension uses reqwest because the SDK cannot execute ext-v1. Keep this
 // narrow adapter Go-like: throttling gets seconds of jittered backoff, not the
@@ -881,12 +895,7 @@ impl S3 {
             cache_opaque_auth: false,
             cache_scope: None,
             extension_attempts,
-            extension_http: reqwest::Client::builder()
-                .timeout(read_timeout)
-                .gzip(true)
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .map_err(|_| Error::Config("extension HTTP client initialization failed".into()))?,
+            extension_http: extension_client(read_timeout, false)?,
         })
     }
 
@@ -983,14 +992,9 @@ impl S3 {
         self.client = Client::from_conf(builder.build());
         self.read_timeout = config.http_timeout;
         self.extension_attempts = config.sdk_max_retries + 1;
-        self.extension_http = reqwest::Client::builder()
-            .danger_accept_invalid_certs(config.no_verify_ssl)
-            .timeout(config.http_timeout)
-            .redirect(reqwest::redirect::Policy::none())
-            .gzip(true)
-            .build()
-            .map_err(|_| Error::Config("extension HTTP client initialization failed".into()))?;
-        self.multipart_age = (!config.no_expire_multipart).then_some(config.multipart_age);
+        self.extension_http = extension_client(config.http_timeout, config.no_verify_ssl)?;
+        self.multipart_age =
+            (!config.read_only() && !config.no_expire_multipart).then_some(config.multipart_age);
         self.copy_threshold = Some(config.multipart_copy_threshold * 1024 * 1024);
         self.storage_class = config.storage_class.clone();
         self.cold_min_size = config.cold_min_size;
@@ -1042,15 +1046,31 @@ impl S3 {
         token: Option<&str>,
         after: Option<&str>,
     ) -> Result<super::extended_list::ListPage> {
-        metrics::observe(&self.diagnostics, Stage::S3List, async {
+        self.list_page(ListReason::Other, relative_prefix, delimiter, token, after)
+            .await
+    }
+
+    pub(super) async fn list_page(
+        &self,
+        reason: ListReason,
+        relative_prefix: &str,
+        delimiter: Option<&str>,
+        token: Option<&str>,
+        after: Option<&str>,
+    ) -> Result<ListPage> {
+        let request = metrics::observe(&self.diagnostics, Stage::S3List, async {
             tokio::time::timeout(
                 self.metadata_timeout(),
                 self.list_after_inner(relative_prefix, delimiter, token, after),
             )
             .await
             .map_err(|_| Error::Timeout("LIST presign/retries/response/fallback"))?
-        })
-        .await
+        });
+        if self.diagnostics.enabled() {
+            metrics::list_scope(reason, relative_prefix, token.is_some(), after, request).await
+        } else {
+            request.await
+        }
     }
 
     async fn list_after_inner(
@@ -1676,6 +1696,11 @@ impl S3 {
             .await
             .map_err(|e| backend("GET", e.as_service_error().and_then(|e| e.code()), &e))?;
         let expected_range = format!("bytes {offset}-{end}/{}", head.size);
+        if response.e_tag().is_some_and(|etag| etag != head.etag) {
+            return Err(Error::InvalidResponse(
+                "GET ETag differs from If-Match".into(),
+            ));
+        }
         if response.content_length() != Some(length as i64)
             || response.content_range() != Some(expected_range.as_str())
         {
@@ -2168,13 +2193,23 @@ impl S3 {
     }
 
     pub async fn delete(&self, key: &str) -> Result<()> {
+        self.delete_object(key, None).await
+    }
+
+    pub(super) async fn delete_object(&self, key: &str, etag: Option<&str>) -> Result<()> {
         self.client
             .delete_object()
             .bucket(&self.bucket)
             .key(self.key(key)?)
+            .set_if_match(etag.map(str::to_owned))
             .send()
             .await
-            .map_err(|e| backend("DELETE", e.as_service_error().and_then(|e| e.code()), &e))?;
+            .map_err(|e| {
+                if etag.is_some() && e.raw_response().is_some_and(|r| r.status().as_u16() == 412) {
+                    return Error::Fs(libc::ESTALE);
+                }
+                backend("DELETE", e.as_service_error().and_then(|e| e.code()), &e)
+            })?;
         Ok(())
     }
 }

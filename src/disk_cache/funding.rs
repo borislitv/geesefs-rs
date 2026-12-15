@@ -3,6 +3,7 @@ use crate::error::{Error, Result};
 
 pub(crate) const PAGE: usize = 4096;
 pub(crate) const JOBS: usize = 4;
+pub(super) const RECOVER_CONCURRENCY: usize = 32;
 pub(crate) const POOL: usize = 512 * 1024;
 pub(crate) const fn rounded(n: usize) -> usize {
     n.div_ceil(PAGE) * PAGE
@@ -91,7 +92,10 @@ impl Funding {
         // index entries. There is no application-enforced index slot ceiling.
         let nominal_entries = (capacity / MAX_PAYLOAD_BYTES).max(1);
         let recent_entries = nominal_entries.min(65_536);
-        let recovery_bytes = rounded(8 * PAGE + 16 * regions + 2 * PAGE);
+        // One 4 KiB blob-index read per active scanner. Native scan results
+        // and the live hash index still have no application-enforced cap.
+        let recovery_bytes =
+            rounded(RECOVER_CONCURRENCY.min(regions) * PAGE + 16 * regions + 2 * PAGE);
         let fixed_bytes = 2 * POOL + recovery_bytes + 1024 * 1024;
         let metadata_bytes = 384 * nominal_entries + 128 * recent_entries + 256 * regions;
         let copy_bytes = JOBS * MAX_PAYLOAD_BYTES;

@@ -5,9 +5,38 @@ Build and test in isolated fixtures with disposable data. The operator also
 authorizes the OpenCode VM for the 2026-10-31 native experiments. Never use
 served mounts or production credentials. Use finite subprocess/operation deadlines.
 
+## Upstream Foyer and LIST attribution — 2026-12-15
+
+Use Rust 1.100.0 with rustfmt/clippy and the Python environment from
+`requirements-fixture.txt`. Run default/all-feature Cargo suites, Clippy with
+denied warnings, formatting, public-source audit and both Python suites. The
+source audit checks locked package origins and license declarations, including
+the [exact Foyer exception](dependency-decisions.md#upstream-foyer-recovery--2026-12-15).
+It is not a security or binary notice audit.
+
+```bash
+timeout 180s python3 scripts/audit_public_sources.py
+timeout 30s python3 -m unittest discover -s tests -p test_public_sources.py
+timeout 600s cargo test --locked --test backend_contract list_metrics_
+timeout 600s cargo test --locked --test disk_cache_engine_integrity --test disk_cache_layout --test disk_cache_recovery
+```
+
+The loopback LIST controls check captured SDK and ext-v1 traffic against the
+exporter, including concurrent prefixes, a cached second traversal, an invalid
+key, a retry, fallback and opaque pagination. Collision qualification spans
+more populated blocks than one 32-scanner wave.
+
+For a dependency transition, run the same disposable adapter harness against
+both locked builds. Seed with `v0.1.24` (Rust 1.96.0), close, verify every
+record with the candidate, append new records, close and verify both sets with
+both builds. Check inode, length, wrong-key misses, 128 KiB records and short
+tails. This passed on 1/16/32/64 MiB regions (256 old and 128 new records per
+layout). The two larger layouts use `prepare_layout_fixture` on 256 MiB files;
+this does not exercise multi-TiB inventory or sustained reclamation.
+
 ## Standard Foyer — 2026-11-17
 
-The adapter uses unmodified crates.io Foyer 0.22.6 with reinsertion enabled.
+The adapter uses unmodified upstream Foyer with reinsertion enabled.
 `disk_cache` checks real recycling, byte-checked recovery and new population after
 restart, plus small records exceeding the nominal full-record count. Recovery
 misses are permitted; a returned value must match its full identity and bytes.
@@ -27,12 +56,9 @@ source fallback and writer tests remain. The Python benchmark suite runs directl
 in CI, rather than being redundantly launched inside a Rust test with a shorter
 deadline. Nominal sizing is neither an occupancy observation nor an RSS cap.
 
-Use Rust 1.96.0 and the Python environment from `requirements-fixture.txt` for the
-current candidate. Run default/all-feature Cargo suites, Clippy with denied
-warnings, formatting, public-source audit, both Python suites and disposable
-native/mounted checks. Source audit accepts registry packages only. The dependency
-audit reports the same ten advisories and five warnings as the previous lockfile;
-it is not a clean security audit. Detailed raw results remain private evidence.
+The 2026-11-17 registry-only lockfile audit reported ten advisories and five
+warnings. This historical result does not cover the current lockfile. Detailed
+raw results remain private evidence.
 
 ## Active reads and persistent fill population — 2026-11-14
 
@@ -101,9 +127,22 @@ timeout 180s cargo test --offline --locked --test metadata_coverage --test looku
 ```
 
 These are deterministic store-boundary controls, not wire retry counts or proof
-that every natural metadata request is avoidable. Separate released-source probes
-reproduce concurrent cold lookup EAGAIN and duplicate directory LIST. They remain
-open; complete-coverage reuse does not establish per-name/per-inode singleflight.
+that every natural metadata request is avoidable. `io_review` covers cold lookup
+sharing, cancellation, stale absence, delimiter order, RO admission, contradictory
+ETags, delayed recovery, independent reads and flush progress. `directory_pages`
+covers concurrent cold cursors, truncated flat responses, cancellation and epoch
+changes. `read_stream_history` checks reopen after draining pending L2 population.
+The SDK controls exercise opaque continuations, legal dot-prefixed names and
+resuming a permitted parent LIST when an exact child probe is denied. Writer
+controls cover a revoked DELETE, a pinned generation under pressure, multipart
+and single-part flushes with a constrained metadata budget. `metadata_limits`
+grows sparse files until a WRITE is refused, then verifies all accepted bytes
+after fsync, including a two-part prefix, unsupported PATCH and a temporary
+failure before the first or after two successful PATCH requests.
+The guarded unlink controls cover a lost response, stale local intent and
+replacement before or during a retry. The SDK fixture checks If-Match on both
+attempts. A child process tests the same private CA and a name mismatch for SDK
+HEAD and signed extended LIST without changing the test runner's trust store.
 The public Go comparison also preserves Rust's stronger permission/getattr
 freshness instead of copying stale reference behavior.
 
@@ -1095,8 +1134,8 @@ private. Successful test/build commands do not turn these quality gaps green.
 
 ## Library and contract checks
 
-Use Rust 1.96.0+ with rustfmt/clippy, Python 3.12+ and the public dependencies from
-`requirements-fixture.txt`. The idle flush-cache policy passes 211 Rust cases,
+The following historical results used Rust 1.96.0+ with rustfmt/clippy, Python
+3.12+ and `requirements-fixture.txt`. The idle flush-cache policy passes 211 Rust cases,
 formatting, all-target/all-feature warning-denying Clippy and the public-source
 audit in Kubernetes. The unchanged runner also passes 57 Python cases.
 Default and System-allocator ThinLTO builds pass; the default release passes

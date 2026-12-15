@@ -4,6 +4,15 @@ from summarize import summarize
 
 
 class SummaryTests(unittest.TestCase):
+    def test_allocator_definitions_remain_separate_for_one_rust_workload(self):
+        common = dict(baseline='a' * 40, state='warm', workload='random', implementation='rust')
+        runs = [dict(common, allocator_definition=dict(provider=name, scope=scope),
+                     metrics=dict(allocator_peak_bytes=size))
+                for name, scope, size in [('system', 'requested', 40), ('jemalloc', 'size classes', 80)]]
+        groups = summarize({'runs': runs})['groups']
+        self.assertEqual([(g['allocator_definition']['provider'], g['metrics']['allocator_peak_bytes']['mean'])
+                          for g in groups], [('jemalloc', 80), ('system', 40)])
+
     def test_failed_and_missing_measurements_are_retained_not_replaced_by_zero(self):
         common = {"baseline": "a" * 40, "state": "cold", "workload": "sequential", "implementation": "rust"}
         runs = [dict(common, repetition=0, correctness=True, metrics={"throughput": 10, "rss_peak_bytes": 8}),

@@ -107,6 +107,15 @@ impl Store for Source {
 
 #[tokio::test]
 async fn qualified_range_stops_disk_waits_after_timeout_and_keeps_actual_worker_owned() {
+    gated_range(false).await;
+}
+
+#[tokio::test]
+async fn missing_prefix_reaches_source_before_the_next_disk_block_finishes() {
+    gated_range(true).await;
+}
+
+async fn gated_range(missing_prefix: bool) {
     let directory = tempfile::tempdir().unwrap();
     let mount = tempfile::tempdir().unwrap();
     std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -123,7 +132,7 @@ async fn qualified_range_stops_disk_waits_after_timeout_and_keeps_actual_worker_
     )
     .await
     .unwrap();
-    for index in 0..32 {
+    for index in usize::from(missing_prefix)..32 {
         let key = DiskKey::new(
             &NAMESPACE,
             b"slow.rpm",
@@ -173,6 +182,10 @@ async fn qualified_range_stops_disk_waits_after_timeout_and_keeps_actual_worker_
     let ino = fs.lookup(1, "slow.rpm").await.unwrap().ino;
     let baseline = fs.effective_budgets().data_used_bytes;
     gate.hold_reads.store(true, Ordering::SeqCst);
+    if missing_prefix {
+        // The first engine lookup completes with a miss; hold the adjacent hit.
+        gate.release.add_permits(1);
+    }
     let reader = tokio::spawn({
         let fs = fs.clone();
         async move { fs.read(ino, 0, MIB).await }
@@ -200,6 +213,34 @@ async fn qualified_range_stops_disk_waits_after_timeout_and_keeps_actual_worker_
         panic!("qualified read did not enter gated I/O");
     }
     entered.unwrap().unwrap().forget();
+    if missing_prefix {
+        tokio::time::timeout(DEADLINE, gate.entered.acquire())
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
+        tokio::time::pause();
+        // A paused clock can reach this bound without reaching the 250ms
+        // disk fallback deadline. The source must have started independently.
+        let early =
+            tokio::time::timeout(Duration::from_millis(100), source.started.notified()).await;
+        let before_release = source.ranges.lock().unwrap().clone();
+        tokio::time::resume();
+        gate.hold_reads.store(false, Ordering::SeqCst);
+        gate.release.add_permits(64);
+        source.release.add_permits(64);
+        let data = tokio::time::timeout(DEADLINE, reader)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(data.as_slice(), &source.bytes[..MIB]);
+        assert_eq!(*source.ranges.lock().unwrap(), [(0, BLOCK)]);
+        fs.shutdown().await.unwrap();
+        assert!(early.is_ok());
+        assert_eq!(before_release, [(0, BLOCK)]);
+        return;
+    }
     let started = std::time::Instant::now();
     let first_get = tokio::time::timeout(Duration::from_secs(1), source.started.notified()).await;
     let first_get_elapsed = started.elapsed();

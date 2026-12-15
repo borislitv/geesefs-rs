@@ -87,11 +87,20 @@ async fn reopening_resets_history_without_discarding_cached_payload() {
     let (store, fs, bytes, _directory) = fixture().await;
     let ino = fs.lookup(1, "file").await.unwrap().ino;
     fs.open(ino, false).unwrap();
-    drop(fs.read(ino, 0, STEP).await.unwrap());
+    assert_eq!(
+        fs.read(ino, 0, STEP).await.unwrap().as_slice(),
+        &bytes[..STEP]
+    );
+    // Reopen a populated window. The source reply can precede publication of
+    // the last speculative records; an in-progress spill isn't a reusable hit.
+    fs.drain_disk_cache(std::time::Duration::from_secs(10))
+        .await
+        .unwrap();
     fs.release(ino);
     fs.open(ino, false).unwrap();
     let first = fs.read(ino, 0, STEP).await.unwrap();
     assert_eq!(first.as_slice(), &bytes[..STEP]);
+    assert_eq!(fs.disk_cache_read_bytes(), MIB as u64);
     assert_eq!(
         *store.read_ranges.lock().unwrap(),
         [(0, MIB)],

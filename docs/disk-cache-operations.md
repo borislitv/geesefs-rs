@@ -69,13 +69,18 @@ capacity/free/used observations. Region fullness includes partially used writer
 regions and obsolete records. Allocated file size and cumulative written bytes
 are not occupancy measurements. Immutable keys do not use a tombstone log.
 
-The released native HashMap has no application-enforced slot cap or public entry
+The native HashMap has no application-enforced slot cap or public entry
 count. Funding uses a nominal full-128-KiB-record count: a page-aligned 1.5-decimal-TB
 device (`1499999997952` bytes) plans 11,444,091 entries; a 2-TiB device plans
 16,777,216. Smaller records can exceed those counts. The fixed allowance is
 deducted from the data lane within `--memory-limit`; insufficient funding rejects
 configuration rather than silently lowering an index cap. Measure native index
 and recovery memory separately from the planned allowance.
+
+The recovery allowance includes one 4 KiB index page per concurrent scanner
+(up to 32), adding at most 96 KiB to the v0.1.24 deduction. Check this headroom
+when running at the minimum data budget. The [upstream change](disk-cache-design.md#supported-library-reuse)
+requires no inventory reset at matching capacity and layout.
 
 ## Cache geometry and cold transition
 
@@ -95,8 +100,8 @@ The cap keeps reclamation granularity bounded even if there are more than
 Both 2 TiB + 1 decimal TB (`3199023255552` bytes) and exactly 3 TiB use 32 MiB regions.
 The flags `--disk-cache-dir`, `--disk-cache-max-size` and `--disk-cache-regex`
 are unchanged. Capacity is still page-aligned (a multiple of 4096 bytes) and
-limited to 8 MiB–16 TiB. Payload records are still at most 128 KiB. The engine
-remains exact crates.io Foyer 0.22.6 with hot-record reinsertion enabled. Only whole regions are usable:
+limited to 8 MiB–16 TiB. Payload records are still at most 128 KiB. Upstream
+Foyer retains hot-record reinsertion. Only whole regions are usable:
 any partial region at the end is an unused internal tail in the allocated file.
 Larger regions make reclamation coarser: each victim covers more capacity and
 can affect more records at once.
